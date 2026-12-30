@@ -1,0 +1,32 @@
+<resources>
+    <style name="Studio" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#070708</item>
+        <item name="android:dialogTheme">@style/PocketSheet</item>
+        <item name="android:alertDialogTheme">@style/PocketDialog</item>
+        <item name="android:colorAccent">#2F71E3</item>
+        <item name="android:navigationBarColor">#070708</item>
+        <item name="android:statusBarColor">#070708</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <style name="PocketDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowAnimationStyle">@style/PocketMotion</item>
+        <item name="android:windowBackground">@drawable/dialog</item>
+        <item name="android:colorAccent">#2F71E3</item>
+        <item name="android:windowMinWidthMinor">89%</item>
+        <item name="android:windowMinWidthMajor">61%</item>
+    </style>
+    <style name="PocketSheet" parent="@android:style/Theme.Material.Dialog">
+        <item name="android:windowAnimationStyle">@style/PocketMotion</item>
+        <item name="android:colorAccent">#2F71E3</item>
+    </style>
+    <style name="SheetMotion">
+        <item name="android:windowEnterAnimation">@anim/sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/sheet_out</item>
+    </style>
+    <style name="PocketMotion">
+        <item name="android:windowEnterAnimation">@anim/pocket_enter</item>
+        <item name="android:windowExitAnimation">@anim/pocket_exit</item>
+    </style>
+</resources>

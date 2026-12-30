@@ -1,0 +1,1506 @@
+{
+"generated": "2026-12-30",
+"source": "anthropics/claude-plugins-official",
+"plugins": {
+"42crunch-api-security-testing": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"adobe-for-creativity": {
+"skills": 15,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"agent-sdk-dev": {
+"skills": 0,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"ai-plugins": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"aikido": {
+"skills": 4,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"airtable": {
+"skills": 8,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"airwallex-agentos": {
+"skills": 5,
+"commands": 0,
+"mcp": 2,
+"local": 0
+},
+"aiven": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"alloydb-omni": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"altimate-code": {
+"skills": 2,
+"commands": 2,
+"mcp": 0,
+"local": 0
+},
+"amazon-location-service": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"amplitude": {
+"skills": 37,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"apollo": {
+"skills": 5,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"apollo-skills": {
+"skills": 14,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"appwrite": {
+"skills": 11,
+"commands": 2,
+"mcp": 1,
+"local": 0
+},
+"astronomer-data-agents": {
+"skills": 34,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"atlan": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"atlassian": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"atlassian-twg-cli": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"atomic-agents": {
+"skills": 7,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"auth0": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"aws-agents": {
+"skills": 8,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"aws-agents-for-devsecops": {
+"skills": 13,
+"commands": 9,
+"mcp": 1,
+"local": 0
+},
+"aws-amplify": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"aws-core": {
+"skills": 13,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"aws-data-analytics": {
+"skills": 13,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"aws-serverless": {
+"skills": 7,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"aws-transform": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"azure": {
+"skills": 28,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"azure-cosmos-db-assistant": {
+"skills": 1,
+"commands": 3,
+"mcp": 0,
+"local": 0
+},
+"azure-sql-developer": {
+"skills": 17,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"base44": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"bigdata-com": {
+"skills": 27,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"bigquery-data-analytics": {
+"skills": 2,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"boltz": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"blackrock-advisor-center-plugin": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"box": {
+"skills": 9,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"brightdata-plugin": {
+"skills": 21,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"buildkite": {
+"skills": 7,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"canva": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"carta-cap-table": {
+"skills": 11,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"carta-crm": {
+"skills": 21,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"carta-investors": {
+"skills": 12,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"catalyst-by-zoho": {
+"skills": 16,
+"commands": 1,
+"mcp": 1,
+"local": 0
+},
+"chrome-devtools-mcp": {
+"skills": 7,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"chronograph-gp": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"chronograph-lp": {
+"skills": 4,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"circle-skills": {
+"skills": 18,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"circleback": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"ckeditor": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"claude-code-setup": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"claude-md-management": {
+"skills": 1,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"clay": {
+"skills": 31,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"clickhouse": {
+"skills": 2,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"clickhouse-best-practices": {
+"skills": 11,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"cloudflare": {
+"skills": 22,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"cloudinary": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"cockroachdb": {
+"skills": 0,
+"commands": 0,
+"mcp": 2,
+"local": 1
+},
+"code-review": {
+"skills": 0,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"coderabbit": {
+"skills": 3,
+"commands": 1,
+"mcp": 1,
+"local": 0
+},
+"codspeed": {
+"skills": 2,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"commit-commands": {
+"skills": 0,
+"commands": 3,
+"mcp": 0,
+"local": 0
+},
+"confidence": {
+"skills": 14,
+"commands": 17,
+"mcp": 2,
+"local": 0
+},
+"context7": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"crowdsec": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"crowdstrike-falcon-foundry": {
+"skills": 14,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"crowdstrike-falcon-fusion": {
+"skills": 7,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"data": {
+"skills": 34,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"data-agent-kit": {
+"skills": 37,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"data-engineering": {
+"skills": 34,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"databases-on-aws": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 2
+},
+"databricks": {
+"skills": 34,
+"commands": 2,
+"mcp": 0,
+"local": 0
+},
+"datadog": {
+"skills": 6,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"datahub-skills": {
+"skills": 13,
+"commands": 8,
+"mcp": 0,
+"local": 0
+},
+"datarobot-agent-skills": {
+"skills": 16,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"deepeval": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"deploy-on-aws": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 2
+},
+"discord": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"dominodatalab": {
+"skills": 26,
+"commands": 4,
+"mcp": 0,
+"local": 1
+},
+"dropbox": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"duckdb-skills": {
+"skills": 9,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"duende-skills": {
+"skills": 24,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"exa": {
+"skills": 2,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"expo": {
+"skills": 24,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"fastly-agent-toolkit": {
+"skills": 10,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"feature-dev": {
+"skills": 0,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"fiftyone": {
+"skills": 18,
+"commands": 2,
+"mcp": 0,
+"local": 1
+},
+"figma": {
+"skills": 17,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"firecrawl": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"forge-skills": {
+"skills": 6,
+"commands": 0,
+"mcp": 2,
+"local": 0
+},
+"frontend-design": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"fullstory": {
+"skills": 5,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"gc-ai": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"github": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"gitlab": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"google-cloud-storage": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"govtribe": {
+"skills": 8,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"grafana-assistant": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"grafana-cloud-mcp": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"grafana-mcp": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"greptile": {
+"skills": 2,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"growthbook": {
+"skills": 4,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"honeycomb": {
+"skills": 11,
+"commands": 1,
+"mcp": 1,
+"local": 0
+},
+"hookify": {
+"skills": 1,
+"commands": 4,
+"mcp": 0,
+"local": 0
+},
+"hostinger": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"huggingface-skills": {
+"skills": 25,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"hunter": {
+"skills": 13,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"hyperframes": {
+"skills": 13,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"idmp-plugin": {
+"skills": 23,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"imessage": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"incident-io": {
+"skills": 11,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"informatica-for-claude-platform": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 2
+},
+"intercom": {
+"skills": 4,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"intuit-quickbooks": {
+"skills": 10,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"jfrog": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"leadfeeder": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"legalzoom": {
+"skills": 1,
+"commands": 1,
+"mcp": 1,
+"local": 0
+},
+"linear": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"linq-alpha": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"liquid-skills": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"logfire": {
+"skills": 6,
+"commands": 4,
+"mcp": 1,
+"local": 0
+},
+"logrocket": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"lovable": {
+"skills": 0,
+"commands": 3,
+"mcp": 1,
+"local": 0
+},
+"lumen": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"lusha": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"mapbox": {
+"skills": 20,
+"commands": 0,
+"mcp": 3,
+"local": 0
+},
+"math-olympiad": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"mcp-apps": {
+"skills": 4,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"mcp-server-dev": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"mercadopago": {
+"skills": 4,
+"commands": 4,
+"mcp": 1,
+"local": 0
+},
+"mergify": {
+"skills": 6,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"microsoft-docs": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"migration-to-aws": {
+"skills": 5,
+"commands": 0,
+"mcp": 2,
+"local": 2
+},
+"mintlify": {
+"skills": 1,
+"commands": 0,
+"mcp": 2,
+"local": 0
+},
+"miro": {
+"skills": 3,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"modern-web-guidance": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"monday-crm": {
+"skills": 10,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"mongodb": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"mongodb-atlas": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"neon": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"netlify-skills": {
+"skills": 15,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"netsuite-ai-companion": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"netsuite-finance-analyst": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"netsuite-suitecloud": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"newrelic": {
+"skills": 4,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"nightvision": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"nimble": {
+"skills": 15,
+"commands": 1,
+"mcp": 1,
+"local": 0
+},
+"noibu": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"notion": {
+"skills": 0,
+"commands": 6,
+"mcp": 1,
+"local": 0
+},
+"nvidia-skills": {
+"skills": 11,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"oracle-ai-data-platform-workbench-databricks-migrator": {
+"skills": 10,
+"commands": 4,
+"mcp": 0,
+"local": 0
+},
+"oracle-ai-data-platform-workbench-engineer-agent": {
+"skills": 37,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"oracle-ai-data-platform-workbench-spark-connectors": {
+"skills": 28,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"outputai": {
+"skills": 51,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"pagerduty": {
+"skills": 0,
+"commands": 2,
+"mcp": 1,
+"local": 0
+},
+"paypal": {
+"skills": 2,
+"commands": 5,
+"mcp": 1,
+"local": 0
+},
+"pendo-analytics": {
+"skills": 6,
+"commands": 0,
+"mcp": 2,
+"local": 0
+},
+"pendo-guides": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"pendo-orchestrate": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"pigment": {
+"skills": 37,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"pinecone": {
+"skills": 9,
+"commands": 1,
+"mcp": 0,
+"local": 1
+},
+"pixeltable": {
+"skills": 1,
+"commands": 2,
+"mcp": 0,
+"local": 0
+},
+"planetscale": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"playground": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"plugin-dev": {
+"skills": 7,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"posthog": {
+"skills": 161,
+"commands": 3,
+"mcp": 1,
+"local": 0
+},
+"postiz": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"postman": {
+"skills": 20,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"pr-review-toolkit": {
+"skills": 0,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"preset-cli-skills": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"prisma": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 1
+},
+"pydantic-ai": {
+"skills": 9,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"qdrant-skills": {
+"skills": 13,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"qodo": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"qodo-standards": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"qt-development-skills": {
+"skills": 13,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"railway": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"ralph-loop": {
+"skills": 0,
+"commands": 3,
+"mcp": 0,
+"local": 0
+},
+"rc": {
+"skills": 24,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"redis-development": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"remember": {
+"skills": 1,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"render": {
+"skills": 21,
+"commands": 2,
+"mcp": 1,
+"local": 0
+},
+"resend": {
+"skills": 5,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"revenuecat": {
+"skills": 24,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"rill": {
+"skills": 10,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"rootly": {
+"skills": 18,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"runway-api": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"sagemaker-ai": {
+"skills": 19,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"sanity": {
+"skills": 8,
+"commands": 4,
+"mcp": 1,
+"local": 0
+},
+"save-to-spotify": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"scandit-sdk": {
+"skills": 86,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"semgrep": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"sentry": {
+"skills": 8,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"sentry-cli": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"servicenow-sdk": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"setup-agent-analytics": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"setup-mcp-agent-analytics": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"shippo": {
+"skills": 9,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"shopify-ai-toolkit": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"skill-creator": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"slack": {
+"skills": 9,
+"commands": 5,
+"mcp": 1,
+"local": 0
+},
+"snowflake-cortex-code": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"sonarqube": {
+"skills": 10,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"sonatype-guide": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"sourcegraph": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"spotify-ads-api": {
+"skills": 19,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"stackhawk-hawkscan": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"stackhawk-api": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"streaming-skills-plugin": {
+"skills": 11,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"stripe": {
+"skills": 10,
+"commands": 2,
+"mcp": 1,
+"local": 0
+},
+"sumup": {
+"skills": 6,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"supabase": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"superdesign": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"superpowers": {
+"skills": 15,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"synthflow": {
+"skills": 2,
+"commands": 0,
+"mcp": 2,
+"local": 0
+},
+"tavily": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"teamcity-cli": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"telegram": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"togetherai-skills": {
+"skills": 14,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"twilio-developer-kit": {
+"skills": 0,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"ui-theme-designer": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"ui5": {
+"skills": 8,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"ui5-modernization": {
+"skills": 19,
+"commands": 0,
+"mcp": 0,
+"local": 1
+},
+"ui5-typescript-conversion": {
+"skills": 1,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"unity": {
+"skills": 33,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"unreal-engine-skills-for-claude-code": {
+"skills": 3,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"valtown": {
+"skills": 11,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"vanguard-advisor-tools": {
+"skills": 1,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"vanta": {
+"skills": 3,
+"commands": 0,
+"mcp": 3,
+"local": 0
+},
+"vanta-mcp-plugin": {
+"skills": 3,
+"commands": 0,
+"mcp": 3,
+"local": 0
+},
+"vercel": {
+"skills": 40,
+"commands": 5,
+"mcp": 1,
+"local": 0
+},
+"vibe-prospecting": {
+"skills": 1,
+"commands": 1,
+"mcp": 0,
+"local": 0
+},
+"vsql-extension-builder": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"windsor-ai": {
+"skills": 1,
+"commands": 3,
+"mcp": 1,
+"local": 0
+},
+"wix": {
+"skills": 15,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"workos": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"youdotcom-agent-skills": {
+"skills": 5,
+"commands": 0,
+"mcp": 3,
+"local": 0
+},
+"zapier": {
+"skills": 4,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"zilliz": {
+"skills": 22,
+"commands": 2,
+"mcp": 0,
+"local": 0
+},
+"zocks-advisor": {
+"skills": 7,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"zoom-plugin": {
+"skills": 33,
+"commands": 0,
+"mcp": 7,
+"local": 0
+},
+"zoominfo": {
+"skills": 35,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"zscaler": {
+"skills": 0,
+"commands": 20,
+"mcp": 0,
+"local": 1
+},
+"langfuse": {
+"skills": 2,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"zyte-web-data": {
+"skills": 5,
+"commands": 0,
+"mcp": 0,
+"local": 0
+},
+"activecampaign": {
+"skills": 6,
+"commands": 5,
+"mcp": 1,
+"local": 0
+},
+"hubspot-sales": {
+"skills": 9,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"dynatrace": {
+"skills": 34,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"wingspan": {
+"skills": 8,
+"commands": 0,
+"mcp": 1,
+"local": 0
+},
+"amazon-selling-partner": {
+"skills": 11,
+"commands": 3,
+"mcp": 1,
+"local": 0
+}
+}
+}

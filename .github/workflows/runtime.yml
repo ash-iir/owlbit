@@ -1,0 +1,36 @@
+name: Publish native runtime
+
+# Copies a prebuilt runtime (built on a phone with tools/pack.py) into a GitHub release so build.sh can fetch it.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Where the runtime zip can be downloaded now
+        required: true
+      sha256:
+        description: Its SHA-256
+        required: true
+      revision:
+        description: Runtime revision (build/assets/revision.txt)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and check
+        run: |
+          curl -fsSL --retry 3 "${{ inputs.url }}" -o native.zip
+          echo "${{ inputs.sha256 }}  native.zip" | sha256sum -c -
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: runtime-${{ inputs.revision }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --title "Native runtime ${{ inputs.revision }}" \
+              --notes "Prebuilt Android ARM64 runtime for build.sh. Not an app release."
+          gh release upload "$TAG" native.zip -R "$GITHUB_REPOSITORY" --clobber

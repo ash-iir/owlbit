@@ -1,0 +1,16 @@
+build/
+libs/
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.apk
+*.idsig
+*.zip
+*.log
+__pycache__/
+.env*
+local.properties
+auth.json
+opencode.json*

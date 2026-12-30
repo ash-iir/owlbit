@@ -1,0 +1,6158 @@
+package dev.pocketcode.studio;
+
+import android.Manifest;
+import android.animation.ValueAnimator;
+import android.app.*;
+import android.content.*;
+import android.content.ClipboardManager;
+import android.content.pm.PackageManager;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.*;
+import android.speech.RecognizerIntent;
+import android.text.*;
+import android.text.style.*;
+import android.view.*;
+import android.view.inputmethod.*;
+import android.widget.*;
+import java.util.*;
+import java.util.regex.*;
+import java.io.*;
+import java.net.URI;
+import org.json.*;
+
+/**
+ * App shell: Home (Automations, Plugins, Projects with nested conversations, standalone
+ * Conversations, floating composer) and the Conversation screen (breadcrumb header, stream with Worked groups,
+ * artifact cards, in-stream approvals, composer with model + permission preset chips) plus the Overview sheet.
+ */
+public final class MainActivity extends Workspace {
+    static final int HOME = 4;
+    static final int SPEECH = 31, ATTACH = 32;
+    /** Standalone conversations live in this hidden project (Project.valid() rejects a leading dot). */
+    static final String SCRATCH = "_scratch";
+    static final String PROCEED = "Proceed with the implementation plan.";
+
+    final Engine.Settings settings = new Engine.Settings();
+    Policy policy;
+    Artifacts artifacts;
+
+    LinearLayout root, activity, header, stream;
+    ScrollView chatScroll;
+    EditText composer;
+    String draft = "", attachment = "", session = "", diagnostic = "", chatName = "", consent = "";
+    JSONArray messages = new JSONArray();
+    boolean plan, running, resumed;
+    String runKey = "";
+    int returnTab = HOME;
+    final List<String> queued = new ArrayList<>();
+    /** Steered messages the running turn could not take: already shown as bubbles, sent next without a new one. */
+    final List<String> unsent = new ArrayList<>();
+    String unsentNow;
+    /** True while a normal chat turn runs (not compaction / plan review): typed messages can steer it. */
+    volatile boolean steerable;
+    final List<String> mentions = new ArrayList<>();
+    final List<File> uploads = new ArrayList<>();
+    final Set<String> sessionAllow = new HashSet<>();
+    String[] pendingRun;
+    Approval approval;
+    TextView thinking;
+    String thinkingText = "Thinking…";
+    String liveProgress = "";
+
+    static final class Approval {
+        String title, details, action;
+        java.util.concurrent.CompletableFuture<Boolean> answer;
+        /** For OpenCode forms (question tool, web search provider…): the form event; result = the user's answer. */
+        JSONObject form, result;
+        String summary = "";
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+    @Override
+    public void onCreate(Bundle b) {
+        super.onCreate(b);
+        loadFonts();
+        prefs = getSharedPreferences("studio", MODE_PRIVATE);
+        Prefs.p = prefs;
+        Market.init(this);
+        Toolbox.ensure(this); // the agent's native developer tools (first run: ~37 MB, in the background)
+        Toolbox.shims(this);
+        Toolbox.watchOpens(this); // links the agent's tools open (OAuth sign-ins) go to the phone's browser
+        if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
+            prefs.edit().putString(Prefs.PRESET, "yolo").apply();
+        if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once
+            prefs.edit().putString(Prefs.QUEUE, "steer").putBoolean("ag.queue.v18", true).apply();
+        try {
+            AutomationReceiver.scheduleAll(this);
+        } catch (Exception ignored) {
+        }
+        policy = new Policy(this);
+        projects = new File(getFilesDir(), "projects");
+        engine = new Engine(this);
+        Thread qc = new Thread(engine::quickCatalog, "owl-catalog");
+        qc.setDaemon(true);
+        qc.start();
+        settings.provider = prefs.getString("providerID", "opencode");
+        settings.model = prefs.getString("model", Engine.Settings.DEFAULT_MODEL);
+        settings.url = prefs.getString("url", "");
+        settings.effort = prefs.getString("effort/" + settings.id(), "");
+        if (settings.custom() && !settings.url.isEmpty()) {
+            customUrl = settings.url;
+            customModel = settings.model;
+        }
+        importName = b == null ? "" : b.getString("import", "");
+        try {
+            if (!projects.exists()) {
+                Project sample = new Project(projects, "Playground");
+                Project.write(new File(sample.files, "hello.js"),
+                        "// Tap Run to execute this file on your phone.\n\nfunction greet(name) {\n  return "
+                                + "\u0060Hello, \u0024{name}!\u0060;\n}\n\nconsole.log(greet('Android'));\n");
+            }
+            new Project(projects, SCRATCH);
+            String last = prefs.getString("project", "Playground");
+            if (!new File(projects, last).isDirectory())
+                last = SCRATCH;
+            load(last);
+        } catch (Exception e) {
+            alert("Couldn’t open workspace", message(e));
+            return;
+        }
+        tab = HOME;
+        Window w = getWindow();
+        w.setStatusBarColor(BG);
+        w.setNavigationBarColor(BG);
+        if (Build.VERSION.SDK_INT >= 30)
+            w.setDecorFitsSystemWindows(false);
+        root = col();
+        root.setBackgroundColor(BG);
+        root.setFocusable(true);
+        root.setFocusableInTouchMode(true);
+        // Edge-to-edge: status/nav bars (gesture or 3-button, any side in landscape), display cutout and the
+        // keyboard all pad the root, so header, composer and the scroll-to-bottom button stay visible.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int[] i = insetsOf(insets, true);
+            v.setPadding(i[0], i[1], i[2], i[3]);
+            return Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
+        });
+        header = row();
+        root.addView(header, lp(F, W));
+        activity = row();
+        activity.setVisibility(View.GONE);
+        root.addView(activity, lp(F, W));
+        body = col();
+        root.addView(body, weight(F, 0));
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+        applyAppearance();
+        boot();
+        PocketService.onStop = () -> {
+            CoMode co = CoMode.current;
+            if (co != null && co.live)
+                stopCo();
+            else if (running)
+                engine.cancel();
+        };
+        handleIntent(getIntent());
+        if (!Onboarding.done())
+            root.post(() -> new Onboarding(this).show());
+    }
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        visible = true;
+        if (Onboarding.showing != null)
+            Onboarding.showing.refresh();
+        if (project != null && tab == AGENT && !chatName.isEmpty() && unread().remove(key(project.root.getName(), chatName)))
+            saveUnread();
+    }
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (Onboarding.showing != null)
+            Onboarding.showing.refresh();
+        if (VoiceSetup.showing != null)
+            VoiceSetup.showing.refresh();
+        if (request == 41 && pendingVoice != 0) {
+            boolean dictation = pendingVoice == 2;
+            pendingVoice = 0;
+            if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                VoiceCall.start(this, dictation);
+            else
+                tip("Voice needs the microphone");
+        }
+    }
+    int pendingVoice; // 1 call, 2 dictation, waiting for the microphone permission
+    VoicePacks voicePacks;
+    VoicePacks voicePacks() {
+        if (voicePacks == null)
+            voicePacks = new VoicePacks(getFilesDir());
+        return voicePacks;
+    }
+    /** A voice-call turn: sent like a typed message (queued when a run is live). */
+    void voiceSend(String text) {
+        if (tab != AGENT) {
+            tab = AGENT;
+            render();
+        }
+        if (running) {
+            if (!steerNow(text)) {
+                queued.add(text);
+                render();
+            }
+            return;
+        }
+        submitText(text);
+    }
+    String lastReply() {
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            String r = m.optString("role");
+            if (r.equals("user")) return "";
+            if (r.equals("assistant")) return m.optString("text");
+        }
+        return "";
+    }
+    @Override
+    protected void onPause() {
+        super.onPause();
+        resumed = false;
+        visible = false;
+    }
+    void handleIntent(Intent intent) {
+        if (intent == null)
+            return;
+        String op = intent.getStringExtra("openProject"), oc = intent.getStringExtra("openChat");
+        if (op != null && !op.isEmpty() && oc != null && !oc.isEmpty()) {
+            intent.removeExtra("openProject");
+            intent.removeExtra("openChat");
+            if (new File(projects, op).isDirectory())
+                root.post(() -> {
+                    if (project != null && project.root.getName().equals(op) && chatName.equals(oc)) {
+                        if (tab != AGENT) {
+                            tab = AGENT;
+                            render();
+                        }
+                    } else if (!running)
+                        openConversation(op, oc);
+                });
+            return;
+        }
+        String id = intent.getStringExtra("automation");
+        if (id == null || id.isEmpty())
+            return;
+        intent.removeExtra("automation");
+        try {
+            JSONArray all = new JSONArray(Prefs.str(Prefs.AUTOMATIONS, "[]"));
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject a = all.getJSONObject(i);
+                if (id.equals(a.optString("id"))) {
+                    runPrompt(a.optString("project", ""), a.optString("prompt", ""));
+                    return;
+                }
+            }
+            tip("Automation not found");
+        } catch (JSONException e) {
+            tip("Automation unavailable");
+        }
+    }
+    void boot() {
+        if (busy)
+            return;
+        job("Starting OpenCode", false,
+                ()
+                        -> {
+                    try {
+                        engine.start();
+                        online = true;
+                        diagnostic = "";
+                    } catch (Exception e) {
+                        online = false;
+                        diagnostic = message(e);
+                    }
+                },
+                () -> {
+                    if (online && !allowed(settings.id()))
+                        selectDefault();
+                    if (!online)
+                        status("Engine unavailable · tap for details", false);
+                    if (online)
+                        resumeInterrupted(false);
+                    if (online)
+                        root.post(this::prewarmChat);
+                    drainPending();
+                    if (online && pendingSubmit != null && !running && !busy) {
+                        String t = pendingSubmit;
+                        pendingSubmit = null;
+                        submitText(t);
+                    }
+                });
+    }
+    // ------------------------------------------------------------------ resume after restart
+    /** Set while send() re-runs an interrupted turn: it records a "Resumed" note instead of a new user bubble. */
+    boolean resuming;
+    static final String RUN = "ag.run";
+    static final String CONTINUE = "The app was restarted while you were working on my last request, so your turn "
+            + "was cut off. Continue exactly where you stopped (check what you already did first) and finish it.";
+    /** The run in progress, written synchronously so it survives an app update, force stop or process death. */
+    void markRun(String kind, String runProject, String runChat, String dir, String prompt, boolean plan) {
+        try {
+            JSONObject r = new JSONObject().put("kind", kind).put("project", runProject).put("chat", runChat)
+                                   .put("dir", dir).put("prompt", prompt).put("plan", plan)
+                                   .put("session", kind.equals("chat") ? session : "").put("t", System.currentTimeMillis());
+            String old = prefs.getString(RUN, "");
+            if (!old.isEmpty()) {
+                JSONObject o = new JSONObject(old);
+                if (o.optString("project").equals(runProject) && o.optString("chat").equals(runChat))
+                    r.put("tries", o.optInt("tries", 0));
+            }
+            prefs.edit().putString(RUN, r.toString()).commit();
+        } catch (JSONException ignored) {
+        }
+    }
+    void runSession(String id) {
+        try {
+            String raw = prefs.getString(RUN, "");
+            if (raw.isEmpty())
+                return;
+            JSONObject r = new JSONObject(raw);
+            if (!"chat".equals(r.optString("kind")))
+                return;
+            prefs.edit().putString(RUN, r.put("session", id).toString()).commit();
+        } catch (JSONException ignored) {
+        }
+    }
+    void clearRun() {
+        prefs.edit().remove(RUN).commit();
+    }
+    /**
+     * On start (engine online): a run that was still marked active was cut off by a restart. Reopen its conversation
+     * and continue it: a chat turn continues on its OpenCode session with a "continue" nudge (or is re-sent if no
+     * session existed yet); a Co mode run is rebuilt from its state.json. After two failed automatic attempts, or when
+     * it cannot start, the conversation shows a Resume button instead.
+     */
+    void resumeInterrupted(boolean manual) {
+        String raw = prefs.getString(RUN, "");
+        if (raw.isEmpty() || running || busy || !online)
+            return;
+        try {
+            JSONObject r = new JSONObject(raw);
+            String proj = r.optString("project"), chat = r.optString("chat"), kind = r.optString("kind");
+            File chatFile = new File(new File(new File(projects, proj), "chats"), chat);
+            if (!chatFile.isFile() || System.currentTimeMillis() - r.optLong("t") > 2 * 86400000L) {
+                clearRun();
+                return;
+            }
+            if (!manual && r.optBoolean("manual", false))
+                return;
+            int tries = manual ? 0 : r.optInt("tries", 0);
+            if (tries >= 2) {
+                prefs.edit().putString(RUN, r.put("manual", true).toString()).commit();
+                String msg = "This run was interrupted by an app restart and couldn’t resume automatically.";
+                if (project.root.getName().equals(proj) && chatName.equals(chat)) {
+                    record("resume", msg);
+                    saveChat();
+                    render();
+                } else
+                    appendToChatFile(proj, chat, "resume", msg);
+                metas.remove(chatFile.getPath());
+                return;
+            }
+            prefs.edit().putString(RUN, r.put("tries", tries + 1).put("manual", false).toString()).commit();
+            openConversation(proj, chat);
+            if (!project.root.getName().equals(proj) || !chatName.equals(chat))
+                return;
+            if (kind.equals("co")) {
+                File dir = new File(chats(), r.optString("dir"));
+                CoMode co = CoMode.restore(this, dir, project.stage, key(proj, chat), proj, chat);
+                if (co == null)
+                    co = new CoMode(this, dir, project.stage, r.optString("prompt"), key(proj, chat), proj, chat);
+                coSticky = true;
+                record("note", "↻ Resumed after restart");
+                saveChat();
+                runCo(co, proj, chat, true);
+            } else {
+                String sid = r.optString("session", "");
+                if (!sid.isEmpty())
+                    session = sid;
+                resuming = true;
+                try {
+                    String again = r.optString("prompt");
+                    // Send the request the run stopped on again (same session keeps the context), never a "continue" prompt.
+                    send(r.optBoolean("plan") && !again.startsWith("/plan") ? "/plan " + again : again);
+                } finally {
+                    resuming = false;
+                }
+            }
+        } catch (Exception e) {
+            clearRun();
+        }
+    }
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        // A run in progress keeps going in the foreground service; only an idle app tears the engine down.
+        boolean working = running || busy;
+        if (engine != null && !working)
+            engine.close();
+        if (!working)
+            worker.shutdownNow();
+        if (Onboarding.showing != null)
+            Onboarding.showing = null;
+    }
+    @Override
+    void detachedDone() {
+        if (!running)
+            return;
+        running = false;
+        try {
+            saveChat();
+        } catch (Exception ignored) {
+        }
+        PocketService.stop(this);
+        alertUser("Agent finished", "Open the conversation to see the result.", false);
+    }
+    @Override
+    public void onBackPressed() {
+        back();
+    }
+    void back() {
+        if (editor != null) {
+            leaveFile();
+            return;
+        }
+        if (!review.isEmpty()) {
+            review = "";
+            if (tab == CHANGES)
+                tab = returnTab == AGENT ? AGENT : HOME;
+            render();
+            return;
+        }
+        if (tab == FILES && !folder.isEmpty()) {
+            parentFolder();
+            return;
+        }
+        if (tab == FILES || tab == TERMINAL || tab == CHANGES) {
+            hideIme();
+            tab = returnTab == AGENT ? AGENT : HOME;
+            render();
+            return;
+        }
+        if (tab == AGENT) {
+            goHome();
+            return;
+        }
+        if (tab == HOME && composer != null && composer.hasFocus()) {
+            hideIme();
+            composer.clearFocus();
+            homeFocus(false);
+            return;
+        }
+        moveTaskToBack(true);
+    }
+    void goHome() {
+        hideIme();
+        if (composer != null)
+            draft = composer.getText().toString();
+        tab = HOME;
+        render();
+    }
+
+    // ------------------------------------------------------------------ public API for other screens
+    /** Start a new conversation in that project (created when missing; "" = standalone) and send the prompt. */
+    void runPrompt(String projectName, String prompt) {
+        if (prompt == null || prompt.trim().isEmpty())
+            return;
+        String name = projectName == null || projectName.trim().isEmpty() ? SCRATCH : projectName.trim();
+        if (busy) {
+            pendingRun = new String[] {name, prompt};
+            tip("Will run when the current task finishes");
+            return;
+        }
+        if (!Project.valid(name))
+            name = SCRATCH;
+        if (!openNew(name))
+            return;
+        submitText(prompt.trim());
+    }
+    void drainPending() {
+        if (pendingRun != null && !busy) {
+            String[] p = pendingRun;
+            pendingRun = null;
+            runPrompt(p[0], p[1]);
+        }
+    }
+    void openSettings() {
+        hideIme();
+        new SettingsScreen(this).show();
+    }
+    /** Re-read Appearance settings (font size, contrast) and re-render. */
+    void applyAppearance() {
+        int size = 14;
+        try {
+            size = Prefs.num(Prefs.FONT_SIZE, 14);
+        } catch (ClassCastException e) {
+            try {
+                size = Integer.parseInt(Prefs.str(Prefs.FONT_SIZE, "14").replaceAll("[^0-9]", ""));
+            } catch (Exception ignored) {
+            }
+        }
+        fontScale = size <= 12 ? .86f : size >= 16 ? 1.14f : 1f;
+        if (root != null)
+            render();
+    }
+    int muted() {
+        return "strong".equals(Prefs.str(Prefs.CONTRAST, "default")) ? 0xffb4b5bc : MUTED;
+    }
+    void openReview() {
+        hideIme();
+        new ReviewScreen(this).show();
+    }
+    void sub(int next) {
+        if (tab == HOME || tab == AGENT)
+            returnTab = tab;
+        afterEditor(() -> {
+            hideIme();
+            editor = null;
+            opened = "";
+            review = "";
+            folder = next == FILES ? "" : folder;
+            tab = next;
+            render();
+        });
+    }
+
+    // ------------------------------------------------------------------ status line
+    @Override
+    void status(String text, boolean canStop) {
+        // The engine starts almost instantly; no "Starting OpenCode" row (owner request).
+        if (text.startsWith("Starting OpenCode"))
+            text = "";
+        if (running) {
+            activity.setVisibility(View.GONE);
+            return;
+        }
+        boolean opening = activity.getVisibility() != View.VISIBLE;
+        activity.removeAllViews();
+        activity.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        if (text.isEmpty())
+            return;
+        if (opening)
+            enter(activity, 0, 6, 165);
+        pad(activity, 18, 4);
+        if (busy) {
+            ProgressBar p = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+            activity.addView(p, lp(15, 15));
+            gap(activity, 9);
+        }
+        TextView v = label(text, sp(13), busy ? muted() : RED);
+        oneLine(v);
+        activity.addView(v, weight(0, 32));
+        activity.setOnClickListener(x -> {
+            if (!busy && !online)
+                showDiagnostic();
+        });
+        if (canStop)
+            activity.addView(chip("Stop", () -> {
+                engine.cancel();
+                status("Stopping…", false);
+            }), lp(W, 34));
+    }
+    void showDiagnostic() {
+        dialog("OpenCode engine", diagnostic, null, null, null, "Close", "Retry", false, () -> { boot(); return true; });
+    }
+
+    // ------------------------------------------------------------------ render
+    private int previousTab = -1;
+    private String previousPage = "";
+
+    void render() {
+        if (root == null)
+            return;
+        String page = tab + "/" + project.root.getName() + "/" + chatName + "/" + folder + "/" + opened + "/" + review;
+        if (composer != null && (tab == HOME || tab == AGENT))
+            draft = composer.getText().toString();
+        composer = null;
+        stream = null;
+        thinking = null;
+        header.removeAllViews();
+        body.removeAllViews();
+        header.setVisibility(View.VISIBLE);
+        if (tab == HOME)
+            home();
+        else if (tab == AGENT)
+            conversation();
+        else {
+            header.setVisibility(View.GONE);
+            switch (tab) {
+                case FILES:
+                    files();
+                    break;
+                case CHANGES:
+                    changes();
+                    break;
+                case TERMINAL:
+                    terminal();
+                    break;
+            }
+        }
+        if (previousTab != tab)
+            enter(body, previousTab < 0 ? 0 : (tab == HOME ? -18 : 18), previousTab < 0 ? 12 : 0, 210);
+        else if (!page.equals(previousPage))
+            enter(body, 0, 6, 170);
+        previousTab = tab;
+        previousPage = page;
+    }
+    @Override
+    LinearLayout pageHead(String heading) {
+        LinearLayout head = row();
+        pad(head, 8, 6);
+        head.addView(iconButton("back", "Back", this::back), lp(42, 44));
+        gap(head, 4);
+        head.addView(title(heading), weight(0, 44));
+        body.addView(head, lp(F, W));
+        line(body);
+        return head;
+    }
+    View hairline() {
+        View v = new View(this);
+        v.setBackgroundColor(STRONG_LINE);
+        return v;
+    }
+
+    // ------------------------------------------------------------------ HOME
+    /** App bar (same on Home and in a conversation): logo, search, settings. */
+    void appBar() {
+        header.setPadding(dp(12), 0, dp(8), 0);
+        header.setBackgroundColor(BG);
+        header.setMinimumHeight(dp(APP_BAR));
+        View logo = logo(19);
+        logo.setContentDescription("Home");
+        if (tab != HOME)
+            press(logo, 0, 22, 0, this::goHome);
+        header.addView(logo, lp(36, APP_BAR));
+        spacer(header);
+        View search = ag("search", TEXT, 19);
+        press(search, 0, 20, 0, this::searchConversations);
+        search.setContentDescription("Search conversations");
+        header.addView(search, lp(40, 40));
+        gap(header, 8);
+        View gear = ag("gear", TEXT, 19);
+        press(gear, 0, 20, 0, this::openSettings);
+        gear.setContentDescription("Settings");
+        header.addView(gear, lp(40, 40));
+        body.addView(hairline(), new LinearLayout.LayoutParams(F, Math.max(1, dp(.8f))));
+    }
+
+    LinearLayout homeProjects, homeConvos;
+    View homeProjChev, homeConvChev, envRow;
+
+    void home() {
+        appBar();
+
+        LinearLayout c = col();
+        c.setPadding(dp(8), dp(8), dp(8), dp(8));
+        c.addView(navRow("clock", "Automations", () -> new AutomationsScreen(this).show()), lp(F, 38));
+        c.addView(navRow("grid", "Plugins", () -> new PluginsScreen(this).show()), lp(F, 38));
+        gap(c, 6);
+
+        boolean projectsOpen = prefs.getBoolean("ag.projectsOpen", true);
+        LinearLayout projBody = col();
+        homeProjects = projBody;
+        LinearLayout ph = sectionHead("Projects", projectsOpen, () -> {
+            prefs.edit().putBoolean("ag.projectsOpen", !projectsOpen).apply();
+            render();
+        });
+        View filter = ag("filter", muted(), 17);
+        press(filter, 0, 20, 0, () -> {
+            String[] opts = {"Last Updated", "Last Prompt"};
+            choose("Sort by", opts, "prompt".equals(prefs.getString("ag.sort", "updated")) ? 1 : 0, i -> {
+                prefs.edit().putString("ag.sort", i == 1 ? "prompt" : "updated").apply();
+                render();
+            });
+        });
+        filter.setContentDescription("Sort");
+        ph.addView(filter, lp(36, 36));
+        View newFolder = ag("folderPlus", muted(), 17);
+        press(newFolder, 0, 20, 0, () -> {
+            if (!idle(newFolder::performClick)) // starting up / a job runs: opens as soon as it ends
+                return;
+            menu(null, new String[] {"New project", "Import folder", "Import ZIP"}, i -> {
+                if (i == 0)
+                    create(0);
+                else
+                    create(i == 1 ? FOLDER : ZIP);
+            });
+        });
+        newFolder.setContentDescription("New project");
+        ph.addView(newFolder, lp(36, 36));
+        c.addView(ph);
+        homeProjChev = sectionChevron;
+        c.addView(projBody, lp(F, W));
+        projBody.setVisibility(projectsOpen ? View.VISIBLE : View.GONE);
+        {
+            Set<String> expanded = new HashSet<>(prefs.getStringSet("ag.expanded", new HashSet<String>()));
+            for (File p : projectDirs()) {
+                String name = p.getName();
+                boolean open = expanded.contains(name);
+                LinearLayout r = row();
+                pad(r, 8, 0);
+                r.addView(ag(open ? "folderOpen" : "folderOutline", muted(), 17), lp(20, 37));
+                gap(r, 10);
+                TextView t = label(name, ts(15.5f), open ? TEXT : NAV);
+                oneLine(t);
+                r.addView(t, weight(0, 37));
+                View plus = ag("plus", muted(), 17);
+                press(plus, 0, 20, 0, () -> {
+                    if (openNew(name))
+                        focus(composer);
+                });
+                plus.setContentDescription("New conversation in " + name);
+                r.addView(plus, lp(36, 36));
+                press(r, 0, 10, 0, () -> {
+                    Set<String> next = new HashSet<>(prefs.getStringSet("ag.expanded", new HashSet<String>()));
+                    if (!next.remove(name))
+                        next.add(name);
+                    prefs.edit().putStringSet("ag.expanded", next).putString("ag.homeProject", name).apply();
+                    render();
+                });
+                r.setOnLongClickListener(v -> {
+                    projectMenu(name);
+                    return true;
+                });
+                projBody.addView(r, lp(F, 37));
+                if (open) {
+                    List<File> list = chatFiles(p);
+                    for (File f : list) projBody.addView(chatRow(name, f, true), lp(F, 37));
+                    if (list.isEmpty()) {
+                        TextView none = label("No conversations", sp(14), DIM);
+                        none.setPadding(dp(46), 0, 0, 0);
+                        projBody.addView(none, lp(F, 38));
+                    }
+                    gap(projBody, 4);
+                }
+            }
+        }
+        if (projBody.getChildCount() == 0) {
+            TextView none = label("No projects yet. Tap the folder icon to create or import one.", ts(14), DIM);
+            none.setPadding(dp(8), dp(6), dp(8), dp(8));
+            projBody.addView(none, lp(F, W));
+        }
+        gap(c, 14);
+        boolean convosOpen = prefs.getBoolean("ag.convosOpen", true);
+        LinearLayout chh = sectionHead("Conversations", convosOpen, () -> {
+            prefs.edit().putBoolean("ag.convosOpen", !convosOpen).apply();
+            render();
+        });
+        View plus = ag("plus", muted(), 17);
+        press(plus, 0, 20, 0, () -> {
+            if (openNew(SCRATCH))
+                focus(composer);
+        });
+        plus.setContentDescription("New conversation");
+        chh.addView(plus, lp(36, 36));
+        c.addView(chh);
+        homeConvChev = sectionChevron;
+        LinearLayout convBody = col();
+        homeConvos = convBody;
+        convBody.setVisibility(convosOpen ? View.VISIBLE : View.GONE);
+        c.addView(convBody, lp(F, W));
+        List<File> standalone = chatFiles(new File(projects, SCRATCH));
+        for (File f : standalone) convBody.addView(chatRow(SCRATCH, f, false), lp(F, 37));
+        if (standalone.isEmpty()) {
+            TextView none = label("No conversations yet. Ask anything below to start one.", ts(14), DIM);
+            none.setPadding(dp(8), dp(6), dp(8), dp(8));
+            convBody.addView(none, lp(F, W));
+        }
+        gap(c, 24);
+        ScrollView s = scroll(c);
+        body.addView(s, weight(F, 0));
+        envRow = chipRow(true);
+        envRow.setVisibility(View.GONE);
+        body.addView(envRow, margin(F, W, 10, 0, 10, 2));
+        body.addView(composerCard(true), margin(F, W, 3, 2, 3, 6));
+        composer.setOnFocusChangeListener((v, has) -> homeFocus(has));
+        if (composer.hasFocus())
+            homeFocus(true);
+    }
+    /** Focusing the composer on Home folds the lists and shows the environment / project row. */
+    void homeFocus(boolean on) {
+        if (tab != HOME || homeProjects == null)
+            return;
+        boolean compose = on || (composer != null && composer.getText().length() > 0 && composer.hasFocus());
+        boolean po = !compose && prefs.getBoolean("ag.projectsOpen", true);
+        boolean co = !compose && prefs.getBoolean("ag.convosOpen", true);
+        homeProjects.setVisibility(po ? View.VISIBLE : View.GONE);
+        homeConvos.setVisibility(co ? View.VISIBLE : View.GONE);
+        if (homeProjChev != null)
+            homeProjChev.animate().rotation(po ? 0 : -90).setDuration(150).start();
+        if (homeConvChev != null)
+            homeConvChev.animate().rotation(co ? 0 : -90).setDuration(150).start();
+        if (envRow != null) {
+            boolean was = envRow.getVisibility() == View.VISIBLE;
+            envRow.setVisibility(compose ? View.VISIBLE : View.GONE);
+            if (compose && !was)
+                enter(envRow, 0, 8, 170);
+        }
+    }
+    /** Chips above the composer: (Home) device + project; (both) conversation mode; (conversation) permission preset. */
+    /** The chip row on screen and which kind it is, so a mode/preset change swaps just it (no full re-render). */
+    View chipRowView;
+    boolean chipRowHome;
+    void refreshChips() {
+        View old = chipRowView;
+        android.view.ViewParent vp = old == null ? null : old.getParent();
+        if (!(vp instanceof ViewGroup)) {
+            render();
+            return;
+        }
+        ViewGroup parent = (ViewGroup) vp;
+        boolean home = chipRowHome;
+        int at = parent.indexOfChild(old);
+        ViewGroup.LayoutParams lp = old.getLayoutParams();
+        int vis = old.getVisibility();
+        View fresh = chipRow(home);
+        fresh.setVisibility(vis);
+        parent.removeViewAt(at);
+        parent.addView(fresh, at, lp);
+        if (home && old == envRow)
+            envRow = fresh;
+    }
+    LinearLayout chipRow(boolean home) {
+        LinearLayout r = row();
+        if (home) {
+            r.addView(envChip("computer", "This Phone", NAV, () -> choose("Run on",
+                    new String[] {"This Phone  ·  on-device OpenCode engine"}, 0, i -> {})));
+            gap(r, 10);
+            String hp = prefs.getString("ag.homeProject", SCRATCH);
+            if (!new File(projects, hp).isDirectory())
+                hp = SCRATCH;
+            String label = hp.equals(SCRATCH) ? "No Project" : hp;
+            r.addView(envChip(hp.equals(SCRATCH) ? null : "folderOutline", label, NAV, this::projectChooser));
+            gap(r, 14);
+        }
+        boolean fast = Prefs.fast();
+        r.addView(envChip(fast ? "bolt" : "checklist", fast ? "Fast" : "Planning", NAV, this::modeSheet));
+        if (!home) {
+            gap(r, 10);
+            String preset = Prefs.presetLabel(policy.preset());
+            r.addView(envChip(preset.equals("Yolo") ? "rocket_launch" : preset.equals("Auto") ? "auto_awesome" : "shield",
+                    preset, NAV, this::presetSheet));
+            if (coSticky) {
+                gap(r, 14);
+                r.addView(coChip());
+            }
+        }
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(r);
+        LinearLayout wrap = row();
+        if (home) {
+            wrap.addView(hs, lp(F, W));
+            chipRowView = wrap;
+            chipRowHome = true;
+            return wrap;
+        }
+        wrap.addView(hs, weight(0, W));
+        wrap.addView(contextChip(), lp(W, 32));
+        chipRowView = wrap;
+        chipRowHome = false;
+        return wrap;
+    }
+    /** "Co mode ×" chip: every message in this conversation goes to the Co mode team; tap to turn it off. */
+    View coChip() {
+        LinearLayout c = row();
+        pad(c, 10, 0);
+        c.setBackground(bg(CONTROL, 16, STRONG_LINE));
+        c.addView(logo(14), lp(16, 30));
+        gap(c, 6);
+        c.addView(label("Co mode", ts(13.5f), TEXT), lp(W, W));
+        gap(c, 6);
+        c.addView(ag("right", MUTED, 13), lp(14, 30));
+        // Tap opens the live Co mode view of this conversation's latest run. Turning Co mode off lives in the
+        // conversation menu (⋮ / long-press) so a tap never ends the team by accident.
+        press(c, CONTROL, 16, STRONG_LINE, this::openLatestCo);
+        return c;
+    }
+    /** Opens the newest Co mode run of the current conversation (live if still running). */
+    void openLatestCo() {
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "co".equals(m.optString("role")) && !m.optString("text").isEmpty()) {
+                openCo(m.optString("text"));
+                return;
+            }
+        }
+        tip("No Co mode run in this conversation yet");
+    }
+    void coOff() {
+        coSticky = false;
+        saveChat();
+        {}
+        render();
+    }
+    View envChip(String icon, String text, int color, Runnable fn) {
+        LinearLayout c = row();
+        pad(c, 6, 0);
+        if (icon != null) {
+            View s = sym(icon, color, 16); // Lucide drawable when there is one, else the drawn icon
+            c.addView(s != null ? s : ag(icon, color, 16), lp(18, 32));
+            gap(c, 6);
+        }
+        TextView t = label(text.length() > 24 ? text.substring(0, 23) + "…" : text, ts(14), color);
+        t.setSingleLine(true);
+        c.addView(t, lp(W, W));
+        gap(c, 4);
+        c.addView(ag("chevron", MUTED, 15), lp(16, 32));
+        press(c, 0, 14, 0, () -> {
+            hideIme();
+            fn.run();
+        });
+        return c;
+    }
+    void projectChooser() {
+        List<File> dirs = projectDirs();
+        String[] opts = new String[dirs.size() + 1];
+        opts[0] = "No Project";
+        String cur = prefs.getString("ag.homeProject", SCRATCH);
+        int sel = 0;
+        for (int i = 0; i < dirs.size(); i++) {
+            opts[i + 1] = dirs.get(i).getName();
+            if (opts[i + 1].equals(cur))
+                sel = i + 1;
+        }
+        choose("Select Project", opts, sel, i -> {
+            prefs.edit().putString("ag.homeProject", i == 0 ? SCRATCH : opts[i]).apply();
+            render();
+        });
+    }
+    void modeSheet() {
+        String[] opts = {"Planning  ·  plans first, artifacts for review", "Fast  ·  executes directly"};
+        choose("Conversation mode", opts, Prefs.fast() ? 1 : 0, i -> {
+            Prefs.put(Prefs.MODE, i == 1 ? "fast" : "planning");
+            refreshChips();
+        });
+    }
+    LinearLayout navRow(String kind, String text, Runnable fn) {
+        LinearLayout r = row();
+        pad(r, 8, 0);
+        r.addView(ag(kind, TEXT, 17), lp(20, 38));
+        gap(r, 10);
+        r.addView(label(text, ts(15.5f), TEXT), weight(0, 38));
+        press(r, 0, 12, 0, () -> {
+            hideIme();
+            fn.run();
+        });
+        return r;
+    }
+    View sectionChevron;
+    LinearLayout sectionHead(String text, boolean open, Runnable toggle) {
+        LinearLayout h = row();
+        pad(h, 8, 0);
+        h.setMinimumHeight(dp(40));
+        LinearLayout left = row();
+        left.addView(label(text, ts(15), muted()));
+        gap(left, 4);
+        View chev = ag("chevron", muted(), 16);
+        chev.setRotation(open ? 0 : -90);
+        sectionChevron = chev;
+        left.addView(chev, lp(18, 28));
+        h.addView(left, lp(W, 40));
+        spacer(h);
+        press(h, 0, 10, 0, toggle);
+        return h;
+    }
+    View chatRow(String projectName, File f, boolean nested) {
+        Meta m = meta(f);
+        LinearLayout r = row();
+        r.setPadding(dp(nested ? 38 : 8), 0, dp(8), 0);
+        String k = key(projectName, f.getName());
+        if (m.pinned) {
+            r.addView(ag("pin", muted(), 14), lp(18, 40));
+            gap(r, 6);
+        }
+        TextView t = label(m.title, ts(15.5f), TEXT);
+        oneLine(t);
+        r.addView(t, weight(0, 37));
+        gap(r, 10);
+        boolean live = running && k.equals(runKey);
+        if (live) {
+            ProgressBar p = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+            r.addView(p, lp(14, 14));
+        } else if (unread().contains(k)) {
+            View dot = new View(this);
+            GradientDrawable d = new GradientDrawable();
+            d.setShape(GradientDrawable.OVAL);
+            d.setColor(ACCENT);
+            dot.setBackground(d);
+            r.addView(dot, lp(8, 8));
+            gap(r, 8);
+        }
+        if (!live)
+            r.addView(label(ago(sortTime(m, f)), ts(14.5f), muted()));
+        press(r, 0, 10, 0, () -> openConversation(projectName, f.getName()));
+        r.setOnLongClickListener(v -> {
+            chatMenu(projectName, f.getName());
+            return true;
+        });
+        return r;
+    }
+    long sortTime(Meta m, File f) {
+        return "prompt".equals(prefs.getString("ag.sort", "updated")) ? m.prompted : f.lastModified();
+    }
+    static String ago(long t) {
+        long s = Math.max(0, (System.currentTimeMillis() - t) / 1000);
+        if (s < 60)
+            return "now";
+        if (s < 3600)
+            return (s / 60) + "m";
+        if (s < 86400)
+            return (s / 3600) + "h";
+        if (s < 86400L * 30)
+            return (s / 86400) + "d";
+        if (s < 86400L * 365)
+            return (s / (86400L * 30)) + "mo";
+        return (s / (86400L * 365)) + "y";
+    }
+    List<File> projectDirs() {
+        List<File> out = new ArrayList<>();
+        try {
+            for (File p : Project.children(projects))
+                if (p.isDirectory() && Project.valid(p.getName()) && !p.getName().equals(SCRATCH))
+                    out.add(p);
+        } catch (Exception ignored) {
+        }
+        final Map<File, Long> times = new HashMap<>();
+        for (File p : out) {
+            long t = p.lastModified();
+            for (File f : chatFiles(p)) t = Math.max(t, sortTime(meta(f), f));
+            times.put(p, t);
+        }
+        Collections.sort(out, (a, b) -> Long.compare(times.get(b), times.get(a)));
+        return out;
+    }
+    List<File> chatFiles(File projectRoot) {
+        List<File> out = new ArrayList<>();
+        File[] all = new File(projectRoot, "chats").listFiles((d, n) -> n.endsWith(".json"));
+        if (all == null)
+            return out;
+        out.addAll(Arrays.asList(all));
+        Collections.sort(out, (a, b) -> {
+            Meta x = meta(a), y = meta(b);
+            if (x.pinned != y.pinned)
+                return x.pinned ? -1 : 1;
+            return Long.compare(sortTime(y, b), sortTime(x, a));
+        });
+        return out;
+    }
+
+    static final class Meta {
+        String title = "Untitled", text = "";
+        long modified, prompted;
+        boolean pinned;
+    }
+    final Map<String, Meta> metas = new HashMap<>();
+    Meta meta(File f) {
+        Meta m = metas.get(f.getPath());
+        if (m != null && m.modified == f.lastModified())
+            return m;
+        m = new Meta();
+        m.modified = f.lastModified();
+        m.prompted = f.lastModified();
+        try {
+            JSONObject o = new JSONObject(Project.read(f));
+            m.pinned = o.optBoolean("pinned");
+            m.prompted = o.optLong("prompted", f.lastModified());
+            JSONArray msgs = o.optJSONArray("messages");
+            String first = "";
+            StringBuilder all = new StringBuilder();
+            if (msgs != null)
+                for (int i = 0; i < msgs.length(); i++) {
+                    JSONObject x = msgs.optJSONObject(i);
+                    if (x == null)
+                        continue;
+                    String role = x.optString("role");
+                    if (role.equals("user") && first.isEmpty())
+                        first = x.optString("text");
+                    if ((role.equals("user") || role.equals("assistant")) && all.length() < 20000)
+                        all.append(x.optString("text")).append('\n');
+                }
+            String title = o.optString("title", "");
+            m.title = !title.isEmpty() ? title : first.isEmpty() ? "Untitled" : titleFrom(first);
+            m.text = all.toString().toLowerCase(Locale.ROOT);
+        } catch (Exception ignored) {
+        }
+        metas.put(f.getPath(), m);
+        return m;
+    }
+    static String titleFrom(String prompt) {
+        String t = prompt.trim().replaceAll("\\s+", " ");
+        if (t.startsWith("/") && t.indexOf(' ') > 0)
+            t = t.substring(t.indexOf(' ') + 1).trim();
+        return t.length() > 60 ? t.substring(0, 60).trim() + "…" : t;
+    }
+    static String key(String projectName, String chat) {
+        return projectName + "/" + chat;
+    }
+    Set<String> unreadCache;
+    Set<String> unread() {
+        if (unreadCache == null)
+            unreadCache = new HashSet<>(prefs.getStringSet("ag.unread", new HashSet<String>()));
+        return unreadCache;
+    }
+    void saveUnread() {
+        prefs.edit().putStringSet("ag.unread", new HashSet<>(unread())).apply();
+    }
+
+    void projectMenu(String name) {
+        String[] opts = {"Files", "Terminal", "History", "Export ZIP", "Rename", "Delete"};
+        menu(name, opts, j -> {
+            int i = j == 2 ? -1 : j > 2 ? j - 1 : j; // History sits after Terminal; the rest keep their numbers
+            if (!idle(() -> projectMenu(name)))
+                return;
+            if (!name.equals(project.root.getName())) {
+                try {
+                    load(name);
+                } catch (Exception e) {
+                    alert("Open project", message(e));
+                    return;
+                }
+            }
+            if (i == -1) {
+                historySheet();
+                return;
+            }
+            tab = HOME;
+            switch (i) {
+                case 0:
+                    sub(FILES);
+                    break;
+                case 1:
+                    sub(TERMINAL);
+                    break;
+                case 2:
+                    startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                                   .setType("application/zip")
+                                                   .addCategory(Intent.CATEGORY_OPENABLE)
+                                                   .putExtra(Intent.EXTRA_TITLE, name + ".zip"),
+                            EXPORT);
+                    break;
+                case 3:
+                    renameProject(name);
+                    break;
+                case 4:
+                    deleteProject(name);
+                    break;
+            }
+        });
+    }
+    void renameProject(String name) {
+        prompt("Rename project", "Project name", name, next -> {
+            if (next.equals(name))
+                return;
+            if (!Project.valid(next) || next.equals(SCRATCH)) {
+                tip("Use letters, numbers, spaces, dots or dashes");
+                return;
+            }
+            File to = new File(projects, next);
+            if (to.exists()) {
+                tip("Name already in use");
+                return;
+            }
+            if (!new File(projects, name).renameTo(to)) {
+                tip("Couldn’t rename");
+                return;
+            }
+            Set<String> ex = new HashSet<>(prefs.getStringSet("ag.expanded", new HashSet<String>()));
+            if (ex.remove(name))
+                ex.add(next);
+            Set<String> un = unread(), moved = new HashSet<>();
+            for (String k : new ArrayList<>(un))
+                if (k.startsWith(name + "/")) {
+                    un.remove(k);
+                    moved.add(next + k.substring(name.length()));
+                }
+            un.addAll(moved);
+            saveUnread();
+            prefs.edit().putStringSet("ag.expanded", ex).apply();
+            metas.clear();
+            try {
+                load(next);
+            } catch (Exception e) {
+                alert("Rename project", message(e));
+            }
+            tab = HOME;
+            render();
+        });
+    }
+    void deleteProject(String name) {
+        Page pg = page("Delete project", "Danger zone");
+        LinearLayout card = card();
+        card.setBackground(bg(BG, 16, 0xff5c2b29));
+        TextView warn = label("Deleting “" + name + "” permanently removes its files, conversations and artifacts "
+                        + "from this phone. Export a ZIP first if you want to keep them.",
+                sp(15), muted());
+        warn.setLineSpacing(dp(4), 1);
+        pad(warn, 18, 16);
+        card.addView(warn);
+        divider(card);
+        LinearLayout actions = row();
+        pad(actions, 16, 14);
+        spacer(actions);
+        actions.addView(chip("Cancel", pg.dialog::dismiss));
+        gap(actions, 10);
+        TextView del = label("Delete project", sp(15), 0xffffffff);
+        pad(del, 18, 10);
+        press(del, 0xffb3261e, 20, 0, () -> {
+            pg.dialog.dismiss();
+            job("Deleting project", false, () -> Project.erase(new File(projects, name)), () -> {
+                metas.clear();
+                for (String k : new ArrayList<>(unread()))
+                    if (k.startsWith(name + "/"))
+                        unread().remove(k);
+                saveUnread();
+                if (project.root.getName().equals(name))
+                    try {
+                        load(SCRATCH);
+                    } catch (Exception ignored) {
+                    }
+                tab = HOME;
+                render();
+                {}
+            });
+        });
+        actions.addView(del);
+        card.addView(actions);
+        pg.content.addView(card, lp(F, W));
+        pg.dialog.show();
+    }
+    void chatMenu(String projectName, String file) {
+        File f = new File(new File(new File(projects, projectName), "chats"), file);
+        Meta m = meta(f);
+        boolean current = file.equals(chatName) && project != null && project.root.getName().equals(projectName);
+        if (current && coSticky) {
+            menu(m.title, new String[] {"Rename", m.pinned ? "Unpin" : "Pin", "Fork", "Turn off Co mode", "Delete"}, i -> {
+                if (i == 3)
+                    coOff();
+                else
+                    chatMenuPick(f, m, projectName, file, i == 4 ? 3 : i);
+            });
+            return;
+        }
+        String[] opts = {"Rename", m.pinned ? "Unpin" : "Pin", "Fork", "Delete"};
+        menu(m.title, opts, i -> chatMenuPick(f, m, projectName, file, i));
+    }
+    void chatMenuPick(File f, Meta m, String projectName, String file, int i) {
+        {
+            if (i == 0)
+                prompt("Rename conversation", "Title", m.title, t -> {
+                    if (!t.isEmpty())
+                        updateChat(f, "title", t);
+                });
+            else if (i == 1)
+                updateChat(f, "pinned", !m.pinned);
+            else if (i == 2)
+                fork(projectName, file);
+            else
+                confirm("Delete conversation?", "“\u2068" + m.title + "\u2069” and its artifacts will be removed.", "Delete",
+                        () -> deleteChat(projectName, file));
+        }
+    }
+    void updateChat(File f, String field, Object value) {
+        try {
+            boolean current = f.getName().equals(chatName) && f.getParentFile().getParentFile().equals(project.root);
+            if (current && "title".equals(field))
+                chatTitle = String.valueOf(value);
+            if (current && "pinned".equals(field))
+                chatPinned = (Boolean) value;
+            JSONObject o = f.isFile() ? new JSONObject(Project.read(f)) : new JSONObject();
+            o.put(field, value);
+            Project.write(f, o.toString());
+            render();
+        } catch (Exception e) {
+            tip("Couldn’t update conversation");
+        }
+    }
+    void deleteChat(String projectName, String file) {
+        if (running && key(projectName, file).equals(runKey)) {
+            afterStop(() -> deleteChat(projectName, file));
+            return;
+        }
+        try {
+            File dir = new File(new File(projects, projectName), "chats");
+            new File(dir, file).delete();
+            Project.erase(Artifacts.brain(dir, file));
+            // Co / swarm state folders of this chat ("<chat>-<run>.co") go with it.
+            String base = file.endsWith(".json") ? file.substring(0, file.length() - 5) : file;
+            File[] left = dir.listFiles();
+            if (left != null)
+                for (File x : left)
+                    if (x.getName().startsWith(base + "-") && (x.getName().endsWith(".co") || x.getName().endsWith(".swarm")))
+                        Project.erase(x);
+        } catch (Exception ignored) {
+        }
+        unread().remove(key(projectName, file));
+        saveUnread();
+        if (projectName.equals(project.root.getName()) && file.equals(chatName)) {
+            resetChat();
+            tab = HOME;
+            homeFocus(false);
+        }
+        render();
+    }
+    void fork(String projectName, String file) {
+        if (!idle(() -> fork(projectName, file)))
+            return;
+        try {
+            File dir = new File(new File(projects, projectName), "chats");
+            JSONObject o = new JSONObject(Project.read(new File(dir, file)));
+            String name = System.currentTimeMillis() + ".json";
+            Meta m = meta(new File(dir, file));
+            o.put("title", "Fork of " + m.title);
+            o.put("session", "");
+            o.put("pinned", false);
+            Project.write(new File(dir, name), o.toString());
+            File from = Artifacts.brain(dir, file);
+            if (from.isDirectory())
+                copyDir(from, Artifacts.brain(dir, name));
+            openConversation(projectName, name);
+            {}
+        } catch (Exception e) {
+            alert("Fork conversation", message(e));
+        }
+    }
+    static void copyDir(File from, File to) throws IOException {
+        to.mkdirs();
+        File[] list = from.listFiles();
+        if (list == null)
+            return;
+        for (File f : list) {
+            File t = new File(to, f.getName());
+            if (f.isDirectory())
+                copyDir(f, t);
+            else
+                java.nio.file.Files.copy(f.toPath(), t.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+    void searchConversations() {
+        LinearLayout c = col();
+        Dialog d = sheet("Search", c);
+        EditText q = input("Search conversations");
+        q.setBackground(bg(COMPOSER, 14, STRONG_LINE));
+        c.addView(q, lp(F, 48));
+        gap(c, 10);
+        LinearLayout results = col();
+        c.addView(results, lp(F, W));
+        Runnable update = () -> {
+            results.removeAllViews();
+            String s = q.getText().toString().trim().toLowerCase(Locale.ROOT);
+            int count = 0;
+            List<File> dirs = projectDirs();
+            dirs.add(new File(projects, SCRATCH));
+            for (File p : dirs) {
+                String pn = p.getName();
+                for (File f : chatFiles(p)) {
+                    Meta m = meta(f);
+                    if (!s.isEmpty() && !m.title.toLowerCase(Locale.ROOT).contains(s)
+                            && !pn.toLowerCase(Locale.ROOT).contains(s) && !m.text.contains(s))
+                        continue;
+                    if (count++ >= 60)
+                        break;
+                    LinearLayout r = col();
+                    pad(r, 10, 8);
+                    TextView t = label(m.title, sp(15.5f), TEXT);
+                    oneLine(t);
+                    r.addView(t);
+                    gap(r, 3);
+                    r.addView(label((pn.equals(SCRATCH) ? "Conversations" : pn) + "  ·  " + ago(f.lastModified()),
+                            sp(13), muted()));
+                    press(r, 0, 12, 0, () -> {
+                        d.dismiss();
+                        openConversation(pn, f.getName());
+                    });
+                    results.addView(r, lp(F, W));
+                }
+            }
+            if (count == 0)
+                results.addView(label("No conversations found", sp(14), muted()), lp(F, 44));
+        };
+        q.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c2) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c2) {}
+            public void afterTextChanged(Editable s) {
+                update.run();
+            }
+        });
+        update.run();
+        d.show();
+        focus(q);
+    }
+
+    // ------------------------------------------------------------------ conversation navigation
+    String chatTitle = "";
+    /** Co mode stays on for a conversation once /co was used in it (composer chip turns it off). */
+    boolean coSticky;
+    /** A message sent while the engine was still starting; submitted once it is online. */
+    String pendingSubmit;
+    boolean chatPinned;
+
+    boolean openNew(String projectName) {
+        if (!idle(() -> openNew(projectName)))
+            return false;
+        try {
+            if (!projectName.equals(project.root.getName()))
+                load(projectName);
+        } catch (Exception e) {
+            alert("Open project", message(e));
+            return false;
+        }
+        resetChat();
+        prefs.edit().putString("ag.homeProject", projectName).apply();
+        tab = AGENT;
+        render();
+        return true;
+    }
+    void openConversation(String projectName, String file) {
+        String k = key(projectName, file);
+        if (!(projectName.equals(project.root.getName()) && file.equals(chatName))) {
+            if (!idle(() -> openConversation(projectName, file)))
+                return;
+            try {
+                if (!projectName.equals(project.root.getName()))
+                    load(projectName);
+            } catch (Exception e) {
+                alert("Open project", message(e));
+                return;
+            }
+            draft = "";
+            readChat(file);
+        }
+        if (unread().remove(k))
+            saveUnread();
+        prefs.edit().putString("ag.homeProject", projectName).apply();
+        tab = AGENT;
+        render();
+    }
+    void resetChat() {
+        messages = new JSONArray();
+        ctxTokens = 0;
+        editIdx = -1;
+        session = chatName = draft = attachment = chatTitle = "";
+        coSticky = false;
+        chatPinned = false;
+        mentions.clear();
+        uploads.clear();
+        queued.clear();
+        unsent.clear();
+        sessionAllow.clear();
+        artifacts = null;
+        policy.override = "";
+        composer = null;
+    }
+    void newChat() {
+        if (!idle(() -> newChat()))
+            return;
+        resetChat();
+        tab = AGENT;
+        render();
+    }
+    String projectLabel() {
+        String n = project.root.getName();
+        return n.equals(SCRATCH) ? "Conversations" : n;
+    }
+
+    // ------------------------------------------------------------------ CONVERSATION
+    void conversation() {
+        root.post(this::prewarmChat);
+        // Conversation header only: ‹  project / Conversation title   ⋮  ▤ — the Home app bar is
+        // hidden inside a chat so the conversation gets the full height.
+        LinearLayout bar = header;
+        bar.setPadding(dp(2), 0, dp(4), 0);
+        bar.setBackgroundColor(BG);
+        bar.setMinimumHeight(dp(APP_BAR));
+        View back = ag("chevronLeft", NAV, 22);
+        press(back, 0, 20, 0, this::goHome);
+        back.setContentDescription("Back");
+        bar.addView(back, lp(40, 44));
+        LinearLayout crumb = row();
+        TextView pn = label(projectLabel(), ts(14.5f), muted());
+        oneLine(pn);
+        pn.setMaxWidth(dp(120));
+        press(pn, 0, 10, 0, this::goHome);
+        crumb.addView(pn);
+        crumb.addView(label(" / ", ts(14.5f), DIM));
+        String title = chatTitle.isEmpty() ? (messages.length() == 0 ? "New conversation" : firstPromptTitle()) : chatTitle;
+        TextView tt = label(title, ts(14.5f), TEXT);
+        oneLine(tt);
+        crumb.addView(tt, weight(0, W));
+        bar.addView(crumb, weight(0, 44));
+        View more = ag("dots", NAV, 19);
+        press(more, 0, 20, 0, this::conversationMenu);
+        more.setContentDescription("More actions");
+        bar.addView(more, lp(38, 40));
+        View ov = ag("overview", NAV, 19);
+        press(ov, 0, 20, 0, this::overview);
+        ov.setContentDescription("Toggle overview panel");
+        bar.addView(ov, lp(38, 40));
+        body.addView(hairline(), new LinearLayout.LayoutParams(F, Math.max(1, dp(.8f))));
+
+        stream = col();
+        pad(stream, 18, 14);
+        chatScroll = scroll(stream);
+        FrameLayout chatFrame = new FrameLayout(this);
+        chatFrame.addView(chatScroll, new FrameLayout.LayoutParams(F, F));
+        View down = ag("chevron", TEXT, 20);
+        down.setBackground(bg(0xff1d1e22, 18, STRONG_LINE));
+        down.setElevation(dp(4));
+        down.setContentDescription("Scroll to bottom");
+        down.setOnClickListener(v -> chatScroll.smoothScrollTo(0, stream.getHeight()));
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        dlp.bottomMargin = dp(10);
+        down.setVisibility(View.GONE);
+        chatFrame.addView(down, dlp);
+        chatScroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+            if (stream == null || chatScroll == null)
+                return;
+            boolean far = stream.getHeight() - (y + chatScroll.getHeight()) > dp(240);
+            if (far && down.getVisibility() != View.VISIBLE) {
+                down.setVisibility(View.VISIBLE);
+                down.setAlpha(0f);
+                down.animate().alpha(1f).setDuration(150).start();
+            } else if (!far && down.getVisibility() == View.VISIBLE)
+                down.setVisibility(View.GONE);
+        });
+        body.addView(chatFrame, weight(F, 0));
+        if (artifacts == null && !chatName.isEmpty()) {
+            Artifacts made = new Artifacts(this, Artifacts.brain(chats(), chatName));
+            made.onCommentsChanged = this::render;
+            artifacts = made;
+        }
+        renderStream();
+        LinearLayout bottom = col();
+        if (artifacts != null && !artifacts.comments.isEmpty()) {
+            LinearLayout chips = row();
+            int n = artifacts.comments.size();
+            TextView cm = label(n + (n == 1 ? " Comment" : " Comments") + "   ×", sp(13.5f), TEXT);
+            pad(cm, 14, 7);
+            press(cm, CONTROL, 16, 0, () -> confirm("Discard comments?",
+                    "The queued artifact comments won’t be sent.", "Discard", () -> {
+                        artifacts.comments.clear();
+                        render();
+                    }));
+            chips.addView(cm);
+            bottom.addView(chips, margin(W, W, 14, 0, 0, 6));
+        }
+        coSlot = col();
+        bottom.addView(coSlot, margin(F, W, 4, 0, 4, 6));
+        if (editing()) {
+            View eb = editBar();
+            bottom.addView(eb, margin(F, 36, 4, 0, 4, 6));
+            enter(eb, 0, 6, 180);
+        }
+        fillCoSlot();
+        bottom.addView(chipRow(false), margin(F, W, 7, 0, 7, 2));
+        bottom.addView(composerCard(false), lp(F, W));
+        body.addView(bottom, margin(F, W, 3, 2, 3, 6));
+        scrollDown();
+    }
+    // ------------------------------------------------------------------ CO MODE (/co; /hive and /swarm are aliases)
+    LinearLayout coSlot;
+    String lastRunProject = "", lastRunChat = "";
+    CoMode coFor(String dirName) {
+        CoMode co = CoMode.current;
+        return co != null && co.dir.getName().equals(dirName) ? co : null;
+    }
+    void fillCoSlot() {
+        if (coSlot == null)
+            return;
+        coSlot.removeAllViews();
+        CoMode co = CoMode.current;
+        coRows = co != null && co.live && tab == AGENT ? 1 : 0;
+        if (co == null || !co.live || project == null || !co.chatKey.equals(key(project.root.getName(), chatName)))
+            return;
+        coSlot.addView(co.statusRow(), lp(F, W));
+    }
+    int coRows = -1;
+    void onCoChanged() {
+        CoMode co = CoMode.current;
+        if (co == null)
+            return;
+        // The status row refreshes itself; rebuild the slot only when Co mode starts or ends.
+        int want = co.live && tab == AGENT ? 1 : 0;
+        if (want != coRows)
+            fillCoSlot();
+        if (co.live && running) {
+            hideThinking(); // the Co status row above the composer shows the live state
+            String retry = co.retryLine();
+            PocketService.update(this, "Co mode · " + co.title, retry.isEmpty() ? co.summary() : retry);
+        }
+    }
+    /** Coordinator narration: a normal assistant message in the conversation the run belongs to. */
+    void coSay(String runProject, String runChat, String text) {
+        runOnUiThread(() -> {
+            String clean = redact(text);
+            if (project != null && project.root.getName().equals(runProject) && chatName.equals(runChat)) {
+                append("assistant", clean);
+                saveChat();
+            } else
+                appendToChatFile(runProject, runChat, "assistant", clean);
+            if (!resumed)
+                PocketService.update(this, "Co mode", CoMode.firstLine(clean.replace("*", "")));
+        });
+    }
+    void appendToChatFile(String projectName, String chat, String role, String text) {
+        try {
+            File f = Project.child(new File(new File(projects, projectName), "chats"), chat);
+            JSONObject o = f.isFile() ? new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"))
+                                      : new JSONObject().put("messages", new JSONArray());
+            JSONArray arr = o.optJSONArray("messages");
+            if (arr == null)
+                o.put("messages", arr = new JSONArray());
+            arr.put(new JSONObject().put("role", role).put("text", text).put("t", System.currentTimeMillis()));
+            Project.write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+    View coCard(String dirName) {
+        CoMode co = coFor(dirName);
+        if (co != null)
+            return co.card();
+        File dir = new File(chats(), dirName);
+        LinearLayout card = col();
+        card.setBackground(bg(0xff0e0e11, 14, LINE));
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout h = row();
+        h.addView(logo(16), lp(20, 22));
+        gap(h, 8);
+        String t = "Co mode";
+        for (String meta : new String[] {"co.json", "swarm.json"})
+            try {
+                t = new JSONObject(new String(java.nio.file.Files.readAllBytes(new File(dir, meta).toPath()), "UTF-8"))
+                            .optString("title", t);
+                break;
+            } catch (Exception ignored) {
+            }
+        TextView tt = label("Co mode · " + t, ts(14.5f), TEXT);
+        tt.setTypeface(medium());
+        oneLine(tt);
+        h.addView(tt, weight(0, W));
+        card.addView(h, lp(F, 24));
+        CoView.Source saved = CoView.saved(dir);
+        String sub = "Finished";
+        if (saved != null)
+            try {
+                JSONObject st = new JSONObject(saved.state(1 << 30));
+                String out = st.optString("outcome");
+                int n = 0;
+                JSONArray ms = st.optJSONArray("members");
+                for (int i = 0; ms != null && i < ms.length(); i++)
+                    if ("worker".equals(ms.getJSONObject(i).optString("role")))
+                        n++;
+                sub = (out.equals("verified") ? "Verified" : out.equals("answered") ? "Answered" : out.equals("stopped")
+                        ? "Stopped" : out.equals("interrupted") ? "Interrupted" : "Finished") + " · " + n
+                        + (n == 1 ? " co-worker" : " co-workers") + " · " + st.optInt("postCount") + " posts";
+            } catch (Exception ignored) {
+            }
+        card.addView(label(sub, ts(12.5f), MUTED), margin(F, W, 28, 2, 0, 0));
+        TextView open = label("Open Co mode  ›", ts(13.5f), LINK);
+        card.addView(open, margin(W, W, 28, 8, 0, 0));
+        press(card, 0, 14, 0, () -> openCo(dirName));
+        return card;
+    }
+    void openCo(String dirName) {
+        CoMode co = coFor(dirName);
+        if (co != null) {
+            CoView.open(this, co);
+            return;
+        }
+        File dir = new File(chats(), dirName);
+        CoView.Source saved = CoView.saved(dir);
+        if (saved != null) {
+            CoView.open(this, saved);
+            return;
+        }
+        File board = new File(dir, "board.md");
+        Ui.Page pg = page("Co mode", "Finished board (read-only).");
+        TextView v = label("", ts(13.5f), NAV);
+        try {
+            v.setText(markdown(new String(java.nio.file.Files.readAllBytes(board.toPath()), "UTF-8")));
+        } catch (Exception e) {
+            v.setText("The board is not available.");
+        }
+        v.setTextIsSelectable(true);
+        v.setLineSpacing(dp(3), 1);
+        pg.content.addView(v);
+        pg.dialog.show();
+    }
+    final Object approvalLock = new Object();
+    /** Co mode members' permission requests: policy first; "ask" goes to the normal approval card, one at a time. */
+    boolean coPermission(String who, JSONObject event, File dir) {
+        if ("form".equals(event.optString("type"))) {
+            synchronized (approvalLock) {
+                File old = currentBrain;
+                currentBrain = dir;
+                try {
+                    return form(event);
+                } finally {
+                    currentBrain = old;
+                }
+            }
+        }
+        JSONArray items = event.optJSONArray("resources");
+        if (CoMode.postCommand(event.optString("action"), items, dir))
+            return true; // the member's own mid-turn board post (post.sh) needs no approval
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; items != null && i < items.length(); i++) text.append(items.optString(i)).append('\n');
+        int d = policy.decide(event.optString("action"), text.toString().trim(), dir);
+        if (d == Policy.ALLOW)
+            return true;
+        if (d == Policy.DENY)
+            return false;
+        synchronized (approvalLock) {
+            File old = currentBrain;
+            currentBrain = dir;
+            try {
+                return permission(event);
+            } finally {
+                currentBrain = old;
+            }
+        }
+    }
+    void stopCo() {
+        CoMode co = CoMode.current;
+        if (co == null || !co.live)
+            return;
+        engine.cancel();
+        co.stop();
+    }
+    static String coCommand(String text) {
+        for (String c : new String[] {"/co", "/hive", "/swarm"})
+            if (text.equals(c) || text.startsWith(c + " ") || text.startsWith(c + "\n"))
+                return c;
+        return null;
+    }
+    void startCo(String text) {
+        String cmd = coCommand(text);
+        String goal = text.substring(cmd.length()).trim();
+        if (goal.isEmpty()) {
+            if (composer != null) {
+                composer.setText("/co ");
+                composer.setSelection(composer.getText().length());
+            }
+            tip("Describe the task after /co");
+            return;
+        }
+        if (!Prefs.bool("ag.swarm.enabled", true)) {
+            tip("Co mode is turned off in Plugins");
+            return;
+        }
+        if (!idle(() -> startCo(text)))
+            return;
+        if (!online) {
+            // Engine still starting: send as soon as it is up, without a status row.
+            pendingSubmit = text;
+            if (composer != null)
+                composer.setText("");
+            draft = "";
+            boot();
+            return;
+        }
+        if (project.pending())
+            try {
+                project.accept();
+            } catch (IOException e) {
+                tip(message(e));
+                return;
+            }
+        hideIme();
+        if (chatName.isEmpty())
+            chatName = System.currentTimeMillis() + ".json";
+        if (composer != null)
+            composer.setText("");
+        draft = "";
+        String base = chatName.endsWith(".json") ? chatName.substring(0, chatName.length() - 5) : chatName;
+        File dir = new File(chats(), base + "-" + System.currentTimeMillis() + ".co");
+        coSticky = true;
+        record("user", text);
+        record("co", dir.getName());
+        prompted = System.currentTimeMillis();
+        saveChat();
+        prompted = 0;
+        String runProject = project.root.getName(), runChat = chatName;
+        runKey = key(runProject, runChat);
+        lastRunProject = runProject;
+        lastRunChat = runChat;
+        // Follow-ups in a sticky Co mode conversation: give the team the recent conversation as context.
+        String task = goal;
+        StringBuilder earlier = new StringBuilder();
+        for (int i = Math.max(0, messages.length() - 9); i < messages.length() - 2; i++) {
+            JSONObject x = messages.optJSONObject(i);
+            if (x == null)
+                continue;
+            String role = x.optString("role");
+            if (role.equals("user") || role.equals("assistant"))
+                earlier.append(role.equals("user") ? "User: " : "Assistant: ")
+                        .append(CoMode.clip(x.optString("text"), 1500)).append("\n\n");
+        }
+        if (earlier.length() > 0)
+            task = "Earlier in this conversation (context only):\n\n" + CoMode.clip(earlier.toString().trim(), 6000)
+                    + "\n\nNew request from the user:\n" + goal;
+        CoMode co = new CoMode(this, dir, project.stage, task, runKey, runProject, runChat);
+        markRun("co", runProject, runChat, dir.getName(), task, false);
+        runCo(co, runProject, runChat, false);
+    }
+    /** Runs (or, after an app restart, resumes) a Co mode run on a worker thread and finishes it in the chat. */
+    void runCo(CoMode co, String runProject, String runChat, boolean resume) {
+        runKey = key(runProject, runChat);
+        lastRunProject = runProject;
+        lastRunChat = runChat;
+        CoMode.current = co;
+        co.listeners.add(this::onCoChanged);
+        running = true;
+        liveProgress = "";
+        thinkingText = resume ? "Co mode · resuming…" : "Co mode · planning…";
+        render();
+        PocketService.start(this, "Co mode", "Planning…", runProject, runChat);
+        String[] problem = {""};
+        List<String> changes = new ArrayList<>();
+        job("Co mode running…", true, () -> {
+            try {
+                new History(project).snapshot("Before Co mode: " + firstLine(co.title), chatName);
+                project.prepare();
+                if (resume)
+                    co.resumeBlocking();
+                else
+                    co.runBlocking();
+            } catch (Exception e) {
+                problem[0] = co.stopped ? "Co mode stopped." : redact(message(e));
+                if (!co.stopped)
+                    co.stop();
+            }
+            try {
+                changes.addAll(project.finish());
+            } catch (Exception e) {
+                try {
+                    project.discard();
+                } catch (IOException ignored) {
+                }
+            }
+        }, () -> {
+            running = false;
+            boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
+            if (same) {
+                changed = changes;
+                if (!problem[0].isEmpty())
+                    record(problem[0].equals("Co mode stopped.") ? "note" : "error", problem[0]);
+                saveChat();
+            } else if (!problem[0].isEmpty())
+                appendToChatFile(runProject, runChat, "note", problem[0]);
+            if (!(resumed && tab == AGENT && same)) {
+                unread().add(key(runProject, runChat));
+                saveUnread();
+            }
+            runKey = "";
+            clearRun();
+            PocketService.stop(this);
+            if (problem[0].isEmpty())
+                autoTitle(runProject, runChat);
+            alertUser(problem[0].isEmpty() ? "Co mode finished" : "Co mode stopped", co.title, false);
+            if (tab == HOME || tab == AGENT)
+                render();
+            if (!queued.isEmpty() && same) // messages the run could no longer take (it was ending)
+                root.post(this::drainQueue);
+        });
+    }
+    // ------------------------------------------------------------------ CONTEXT USAGE + COMPACTION
+    long ctxTokens;
+    ContextChip ctxView;
+    /** Rough token count: about 4 characters per token for Latin text, 2 for other scripts. */
+    static long estTokens(String t) {
+        if (t == null) return 0;
+        long latin = 0, other = 0;
+        for (int i = 0; i < t.length(); i++) if (t.charAt(i) < 0x250) latin++; else other++;
+        return latin / 4 + other / 2;
+    }
+    /** Context size after a step = prompt tokens (incl. cache reads) + the step's output, as OpenCode reports them. */
+    /** Co mode: the coordinator's session context drives the ring of the chat that started the run. */
+    void coContext(String runProject, String runChat, long used) {
+        runOnUiThread(() -> {
+            if (project == null || !project.root.getName().equals(runProject) || !chatName.equals(runChat))
+                return;
+            ctxTokens = used;
+            if (ctxView != null)
+                ctxView.refresh();
+        });
+    }
+    static long contextOf(JSONObject stepFinish) {
+        JSONObject part = stepFinish.optJSONObject("part");
+        JSONObject tk = part == null ? stepFinish.optJSONObject("tokens") : part.optJSONObject("tokens");
+        if (tk == null)
+            return 0;
+        long n = tk.optLong("input", 0) + tk.optLong("output", 0) + tk.optLong("reasoning", 0);
+        JSONObject cache = tk.optJSONObject("cache");
+        if (cache != null)
+            n += cache.optLong("read", 0) + cache.optLong("write", 0);
+        return n;
+    }
+    long contextLimit() {
+        Catalog.Model m = engine == null ? null : engine.catalog.lookup.get(settings.id());
+        return m != null && m.context > 0 ? m.context : 128000;
+    }
+    static String kTokens(long n) {
+        if (n >= 1000000)
+            return String.format(Locale.US, "%.1fM", n / 1e6);
+        if (n >= 1000)
+            return String.format(Locale.US, n >= 100000 ? "%.0fk" : "%.1fk", n / 1e3);
+        return String.valueOf(n);
+    }
+    /** Small ring + percentage next to the composer chips; tap for details and "Compact now". */
+    final class ContextChip extends LinearLayout {
+        final View ring;
+        final TextView pct;
+        float frac;
+        ContextChip() {
+            super(MainActivity.this);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(dp(8), 0, dp(8), 0);
+            ring = new View(MainActivity.this) {
+                final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override
+                protected void onDraw(Canvas c) {
+                    float s = Math.min(getWidth(), getHeight()), sw = dp(2.2f), r = s / 2f - sw;
+                    float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(sw);
+                    p.setStrokeCap(Paint.Cap.ROUND);
+                    p.setColor(0xff2a2a2e);
+                    c.drawCircle(cx, cy, r, p);
+                    p.setColor(frac >= .9f ? RED : frac >= .7f ? YELLOW : NAV);
+                    if (frac > 0)
+                        c.drawArc(new RectF(cx - r, cy - r, cx + r, cy + r), -90, Math.max(8, 360 * frac), false, p);
+                }
+            };
+            addView(ring, lp(16, 16));
+            pct = label("", ts(12.5f), muted());
+            addView(pct, margin(W, W, 6, 0, 0, 0));
+            press(this, 0, 14, 0, MainActivity.this::contextSheet);
+            setContentDescription("Context usage");
+            refresh();
+        }
+        void refresh() {
+            frac = Math.min(1f, ctxTokens / (float) Math.max(1, contextLimit()));
+            pct.setText(ctxTokens == 0 ? "0%" : Math.max(1, Math.round(frac * 100)) + "%");
+            ring.invalidate();
+        }
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            if (ctxView == this)
+                ctxView = null;
+        }
+    }
+    View contextChip() {
+        ctxView = new ContextChip();
+        return ctxView;
+    }
+    void contextSheet() {
+        hideIme();
+        long limit = contextLimit();
+        int pc = (int) Math.round(100.0 * ctxTokens / Math.max(1, limit));
+        LinearLayout c = col();
+        TextView big = label(pc + "% of context used", ts(18), TEXT);
+        c.addView(big);
+        gap(c, 4);
+        c.addView(label(kTokens(ctxTokens) + " of " + kTokens(limit) + " tokens · " + modelName(), ts(13), muted()));
+        gap(c, 12);
+        View bar = new View(this) {
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override
+            protected void onDraw(Canvas cv) {
+                float h = getHeight(), w = getWidth();
+                p.setColor(0xff1f2024);
+                cv.drawRoundRect(new RectF(0, 0, w, h), h / 2, h / 2, p);
+                float f = Math.min(1f, ctxTokens / (float) Math.max(1, limit));
+                p.setColor(f >= .9f ? RED : f >= .7f ? YELLOW : ACCENT);
+                if (f > 0)
+                    cv.drawRoundRect(new RectF(0, 0, Math.max(h, w * f), h), h / 2, h / 2, p);
+            }
+        };
+        c.addView(bar, lp(F, 6));
+        gap(c, 14);
+        TextView d = label("When a conversation gets long, compacting asks the agent to summarize everything so far and "
+                        + "continue in a fresh context. It also happens automatically near the limit.", ts(13.5f), MUTED);
+        d.setLineSpacing(dp(2), 1);
+        c.addView(d);
+        gap(c, 16);
+        Dialog[] dl = {null};
+        TextView go = primary("Compact now", () -> {
+            if (dl[0] != null)
+                dl[0].dismiss();
+            compact(false);
+        });
+        LinearLayout r = row();
+        r.addView(go, lp(W, 34));
+        c.addView(r);
+        dl[0] = sheet("Context window", c);
+        dl[0].show();
+    }
+    /** Compaction: the agent summarizes the conversation; the next turn starts a fresh session from that summary. */
+    void compact(boolean auto) {
+        if (running && !auto) {
+            afterRun(() -> compact(false));
+            tip("Compacting after the current task");
+            return;
+        }
+        if (running || busy || project == null)
+            return;
+        if (messages.length() == 0) {
+            tip("Nothing to compact yet");
+            return;
+        }
+        String runProject = project.root.getName(), runChat = chatName;
+        String prev = session;
+        String ask = "Summarize this conversation so far so that it can continue in a fresh context without losing "
+                + "anything important: the user's goals and preferences, decisions made, files created or changed (with "
+                + "paths), commands and results that matter, open problems and the next steps. Be complete but compact. "
+                + "Use Markdown bullet points. Do not call tools; reply with the summary only.";
+        String prompt = prev.isEmpty() ? ask + "\n\nConversation:\n" + transcript() : ask;
+        runKey = key(runProject, runChat);
+        running = true;
+        liveProgress = "";
+        thinkingText = "Compacting conversation…";
+        render();
+        StringBuilder summary = new StringBuilder();
+        String[] err = {""};
+        job("Compacting…", true, () -> {
+            try {
+                project.prepare();
+                engine.ask(project, settings, prompt, prev, true, null, Artifacts.brain(chats(), runChat), ev -> false, line -> {
+                    try {
+                        JSONObject e = new JSONObject(line);
+                        JSONObject part = e.optJSONObject("part");
+                        if ("text".equals(e.optString("type")) && part != null)
+                            summary.append(summary.length() > 0 ? "\n\n" : "").append(part.optString("text").trim());
+                        else if ("error".equals(e.optString("type"))) {
+                            JSONObject x = e.optJSONObject("error");
+                            err[0] = x == null ? e.optString("error") : x.optString("message", x.toString());
+                        }
+                    } catch (JSONException ignored) {
+                    }
+                });
+            } catch (Exception e) {
+                if (err[0].isEmpty())
+                    err[0] = message(e);
+            }
+            try {
+                project.discard();
+            } catch (IOException ignored) {
+            }
+        }, () -> {
+            running = false;
+            runKey = "";
+            boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
+            if (same) {
+                String s = redact(summary.toString().trim());
+                if (!s.isEmpty() && err[0].isEmpty()) {
+                    record("compact", s);
+                    session = "";
+                    // the next turn starts with the summary plus the agent's own instructions and tools
+                    ctxTokens = Prefs.num("ctx.base", 4000) + estTokens(s);
+                } else
+                    record("note", "Couldn’t compact the conversation" + (err[0].isEmpty() ? "" : ": " + firstLine(redact(err[0]))));
+                saveChat();
+            }
+            if (tab == AGENT || tab == HOME)
+                render();
+            root.post(this::drainPending);
+        });
+    }
+    /** collapsed "Conversation compacted" divider that expands to the summary. */
+    View compactRow(String summary) {
+        LinearLayout box = col();
+        LinearLayout r = row();
+        View l1 = new View(this);
+        l1.setBackgroundColor(LINE);
+        r.addView(l1, weight(0, 1));
+        gap(r, 10);
+        r.addView(icon("refresh", muted(), 14), lp(16, 28));
+        gap(r, 6);
+        r.addView(label("Conversation compacted", ts(12.5f), muted()));
+        gap(r, 4);
+        View chev = ag("chevron", muted(), 14);
+        chev.setRotation(-90);
+        r.addView(chev, lp(16, 28));
+        gap(r, 10);
+        View l2 = new View(this);
+        l2.setBackgroundColor(LINE);
+        r.addView(l2, weight(0, 1));
+        box.addView(r, lp(F, 30));
+        TextView body = label("", ts(13.5f), NAV);
+        body.setText(markdown(summary));
+        body.setLineSpacing(dp(3), 1);
+        body.setTextIsSelectable(true);
+        LinearLayout card = col();
+        card.setBackground(bg(0xff0e0e11, 12, LINE));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.addView(body);
+        card.setVisibility(View.GONE);
+        box.addView(card, margin(F, W, 0, 6, 0, 0));
+        press(r, 0, 10, 0, () -> {
+            boolean open = card.getVisibility() != View.VISIBLE;
+            card.setVisibility(open ? View.VISIBLE : View.GONE);
+            chev.animate().rotation(open ? 0 : -90).setDuration(150).setInterpolator(ease).start();
+            if (open)
+                enter(card, 0, -3, 160);
+        });
+        return box;
+    }
+    final Set<String> titling = new HashSet<>();
+    /**
+     * title: after the first finished reply of an untitled conversation, ask the current model in
+     * the background (read-only, no tools) for a 3–6 word title in the user's language; slash commands stripped.
+     * Header and conversation list update when it arrives. Falls back silently to the first prompt.
+     */
+    void autoTitle(String runProject, String runChat) {
+        if (engine == null || !online || runChat.isEmpty())
+            return;
+        File f = new File(new File(new File(projects, runProject), "chats"), runChat);
+        String first = "", reply = "";
+        try {
+            JSONObject o = new JSONObject(Project.read(f));
+            if (!o.optString("title", "").isEmpty())
+                return;
+            JSONArray msgs = o.optJSONArray("messages");
+            for (int i = 0; msgs != null && i < msgs.length(); i++) {
+                JSONObject x = msgs.optJSONObject(i);
+                if (x == null)
+                    continue;
+                if (first.isEmpty() && "user".equals(x.optString("role")))
+                    first = x.optString("text");
+                else if (!first.isEmpty() && reply.isEmpty() && "assistant".equals(x.optString("role")))
+                    reply = x.optString("text");
+            }
+        } catch (Exception e) {
+            return;
+        }
+        titleWith(runProject, runChat, first, reply);
+    }
+    void titleWith(String runProject, String runChat, String first, String reply) {
+        if (engine == null || !online || runChat.isEmpty())
+            return;
+        File f = new File(new File(new File(projects, runProject), "chats"), runChat);
+        String q = titleFrom(first);
+        if (q.isEmpty() || !titling.add(key(runProject, runChat)))
+            return;
+        String prompt = "Write a short title (3 to 6 words) for this conversation, in the same language as the user's "
+                + "message. Describe the topic, like a chat list title. Reply with ONLY the title: no quotes, no "
+                + "markdown, no trailing punctuation.\n\nUser: " + CoMode.clip(q, 600)
+                + (reply.isEmpty() ? "" : "\n\nAssistant (start): " + CoMode.clip(reply, 400));
+        Engine.Settings st = new Engine.Settings();
+        st.provider = settings.provider;
+        st.model = settings.model;
+        st.url = settings.url;
+        st.key = settings.key;
+        new Thread(() -> {
+            StringBuilder out = new StringBuilder();
+            try {
+                File cwd = new File(getCacheDir(), "titles");
+                Project.mkdir(cwd);
+                engine.run(cwd, st, prompt, "", true, null, null, null, line -> {
+                    try {
+                        JSONObject e = new JSONObject(line);
+                        JSONObject part = e.optJSONObject("part");
+                        if ("text".equals(e.optString("type")) && part != null)
+                            out.append(part.optString("text"));
+                    } catch (JSONException ignored) {
+                    }
+                }, new java.util.concurrent.atomic.AtomicReference<>(), 90);
+            } catch (Exception ignored) {
+            }
+            String t = cleanTitle(out.toString());
+            runOnUiThread(() -> {
+                titling.remove(key(runProject, runChat));
+                if (t.isEmpty())
+                    return;
+                boolean current = project.root.getName().equals(runProject) && chatName.equals(runChat);
+                if (current) {
+                    if (!chatTitle.isEmpty())
+                        return;
+                    chatTitle = t;
+                    saveChat();
+                } else
+                    try {
+                        JSONObject o = new JSONObject(Project.read(f));
+                        if (!o.optString("title", "").isEmpty())
+                            return;
+                        o.put("title", t);
+                        Project.write(f, o.toString());
+                    } catch (Exception e) {
+                        return;
+                    }
+                metas.remove(f.getPath());
+                if (tab == HOME || tab == AGENT)
+                    render();
+            });
+        }, "title").start();
+    }
+    static String cleanTitle(String raw) {
+        String t = raw == null ? "" : raw.trim();
+        int nl = t.indexOf('\n');
+        if (nl > 0)
+            t = t.substring(0, nl).trim();
+        t = t.replaceAll("^(?i)title\\s*:\\s*", "").replaceAll("[*_`#\"“”]", "").replaceAll("[.。!?:;,]+$", "").trim();
+        if (t.length() > 60)
+            t = t.substring(0, 60).trim() + "…";
+        return t.split("\\s+").length > 12 ? "" : t;
+    }
+    String firstPromptTitle() {
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role")))
+                return titleFrom(m.optString("text"));
+        }
+        return "New conversation";
+    }
+    void conversationMenu() {
+        if (chatName.isEmpty() || messages.length() == 0) {
+            tip("Send a message first");
+            return;
+        }
+        chatMenu(project.root.getName(), chatName);
+    }
+
+    LinearLayout group;
+    TextView groupLabel;
+    LinearLayout groupBody;
+    int groupCount;
+    final StringBuilder turnText = new StringBuilder();
+
+    void renderStream() {
+        group = null;
+        turnText.setLength(0);
+        if (messages.length() == 0) {
+            LinearLayout intro = col();
+            intro.setGravity(Gravity.CENTER_HORIZONTAL);
+            gap(intro, 60);
+            intro.addView(logo(40), lp(48, 48));
+            gap(intro, 18);
+            TextView h = label(project.root.getName().equals(SCRATCH) ? "What can I help with?" : projectLabel(),
+                    sp(22), TEXT);
+            h.setGravity(Gravity.CENTER);
+            intro.addView(h);
+            gap(intro, 8);
+            TextView d = label("Ask anything, @ to mention files, / for actions like /plan.", sp(14.5f), muted());
+            d.setGravity(Gravity.CENTER);
+            intro.addView(d);
+            stream.addView(intro, lp(F, W));
+        }
+        boolean turnHasReply = false;
+        for (int i = Math.max(0, messages.length() - 120); i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null)
+                continue;
+            String role = m.optString("role");
+            if (role.equals("user") && turnHasReply) {
+                replyActions(turnText.toString(), false);
+                turnText.setLength(0);
+                turnHasReply = false;
+            }
+            if (role.equals("assistant")) {
+                turnHasReply = true;
+                turnText.append(m.optString("text")).append("\n\n");
+            }
+            msgTime = m.optLong("t", 0);
+            msgIndex = i;
+            bubble(role, m.optString("text"));
+        }
+        boolean live = running && key(project.root.getName(), chatName).equals(runKey);
+        JSONObject lastMsg = messages.length() == 0 ? null : messages.optJSONObject(messages.length() - 1);
+        if (!live && lastMsg != null && "error".equals(lastMsg.optString("role")) && CoMode.quota(lastMsg.optString("text")))
+            stream.addView(limitRow(), margin(F, W, 0, 0, 0, 8));
+        if (turnHasReply && !live)
+            replyActions(turnText.toString(), true);
+        if (!live && !changed.isEmpty() && !Prefs.knowledgeWork())
+            stream.addView(changesCard(), margin(F, W, 0, 8, 0, 8));
+        for (int i = 0; i < queued.size(); i++) stream.addView(queuedBubble(i), queuedParams());
+        if (live) {
+            if (approval != null && !approval.answer.isDone())
+                stream.addView(approvalCard(approval), margin(F, W, 0, 6, 0, 6));
+            showThinking();
+        }
+    }
+    LinearLayout.LayoutParams queuedParams() {
+        LinearLayout.LayoutParams p = margin(W, W, 40, 6, 0, 6);
+        p.gravity = Gravity.END;
+        return p;
+    }
+    View queuedBubble(int index) {
+        LinearLayout box = col();
+        box.setBackground(bg(ELEVATED, 18, STRONG_LINE));
+        pad(box, 14, 10);
+        box.setAlpha(.75f);
+        TextView t = label(queued.get(index), sp(15), TEXT);
+        box.addView(t);
+        gap(box, 8);
+        LinearLayout r = row();
+        r.addView(label("Queued", sp(12.5f), muted()));
+        gap(r, 12);
+        TextView now = label("Send now", sp(13), TEXT);
+        pad(now, 12, 5);
+        press(now, CONTROL, 14, 0, () -> {
+            if (index < queued.size()) {
+                String s = queued.remove(index);
+                queued.add(0, s);
+            }
+            if (running)
+                engine.cancel();
+            else
+                drainQueue();
+        });
+        r.addView(now);
+        box.addView(r);
+        return box;
+    }
+    View changesCard() {
+        LinearLayout c = row();
+        c.setBackground(bg(ELEVATED, 16, LINE));
+        pad(c, 16, 12);
+        c.addView(ag("review", TEXT, 18), lp(22, 22));
+        gap(c, 10);
+        int n = changed.size();
+        c.addView(label(n + (n == 1 ? " file changed" : " files changed"), sp(15), TEXT), weight(0, W));
+        c.addView(chip("Review", this::openReview));
+        return c;
+    }
+    void replyActions(String text, boolean last) {
+        LinearLayout r = row();
+        View copy = ag("copy", muted(), 16);
+        press(copy, 0, 14, 0, () -> { copyText(text.trim()); pulse(copy); });
+        copy.setContentDescription("Copy");
+        r.addView(copy, lp(34, 32));
+        final View[] thumbs = new View[2];
+        for (int j = 0; j < 2; j++) {
+            int idx = j;
+            View t = ag(j == 0 ? "thumbUp" : "thumbDown", muted(), 16);
+            press(t, 0, 14, 0, () -> {
+                thumbs[idx].setAlpha(1f);
+                thumbs[1 - idx].setAlpha(.35f);
+                {}
+            });
+            t.setContentDescription(j == 0 ? "Good response" : "Bad response");
+            thumbs[j] = t;
+            r.addView(t, lp(34, 32));
+        }
+        if (last && !running) {
+            View retry = icon("refresh", muted(), 16);
+            press(retry, 0, 14, 0, this::retryLast);
+            retry.setContentDescription("Retry");
+            r.addView(retry, lp(34, 32));
+        }
+        if (last && !chatName.isEmpty()) {
+            View branch = icon("split", muted(), 16);
+            press(branch, 0, 14, 0, () -> fork(project.root.getName(), chatName));
+            branch.setContentDescription("Branch to new chat");
+            r.addView(branch, lp(34, 32));
+        }
+        stream.addView(r, margin(W, W, -8, 2, 0, 14));
+    }
+
+    void selectFile() {
+        try {
+            String[] files = Project.list(project.files).toArray(new String[0]);
+            if (files.length == 0) {
+                tip("This project has no files");
+                return;
+            }
+            Arrays.sort(files);
+            menu("Mention a file", files, i -> attach(files[i]));
+        } catch (Exception e) {
+            alert("Mention a file", message(e));
+        }
+    }
+    @Override
+    void attach(String file) {
+        if (tab != AGENT && tab != HOME) {
+            if (composer != null)
+                draft = composer.getText().toString();
+            tab = AGENT;
+            editor = null;
+            opened = "";
+            render();
+        }
+        if (!mentions.contains(file))
+            mentions.add(file);
+        if (composer != null) {
+            Editable e = composer.getText();
+            int at = composer.getSelectionStart();
+            if (at > 0 && e.charAt(at - 1) == '@')
+                e.replace(at - 1, at, "@" + file + " ");
+            else
+                e.insert(Math.max(0, at), "@" + file + " ");
+            focus(composer);
+        }
+    }
+    void scrollDown() {
+        ScrollView s = chatScroll;
+        if (s != null)
+            s.post(() -> {
+                if (s.getChildCount() > 0)
+                    s.scrollTo(0, s.getChildAt(0).getHeight());
+            });
+    }
+    /** Quick fade on a tapped icon: the feedback instead of a toast. */
+    static void pulse(View v) {
+        v.animate().alpha(.3f).setDuration(110).withEndAction(() -> v.animate().alpha(1f).setDuration(220));
+    }
+    void copyText(String content) {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        clipboard.setPrimaryClip(ClipData.newPlainText("Owlbit", content)); // no toast (owner rule); Android shows its own
+    }
+
+    // ------------------------------------------------------------------ stream items
+    void addToStream(View v, LinearLayout.LayoutParams p) {
+        if (stream == null)
+            return;
+        int at = stream.getChildCount();
+        if (thinking != null && thinking.getParent() == stream)
+            at = stream.indexOfChild(thinking);
+        // queued bubbles stay last (before thinking)
+        stream.addView(v, at, p);
+    }
+    void toolRow(String value) {
+        if (Prefs.knowledgeWork())
+            return;
+        boolean verbose = false; // tool calls are always collapsed by default ("Worked for" group)
+        if (group == null || group.getParent() != stream || stream.indexOfChild(group) != lastContentIndex()) {
+            group = col();
+            groupCount = 0;
+            groupStart = msgTime;
+            LinearLayout head = row();
+            groupLabel = label("Worked", ts(13.5f), muted());
+            head.addView(groupLabel);
+            gap(head, 4);
+            View chev = ag("chevron", muted(), 15);
+            chev.setRotation(verbose ? 0 : -90);
+            head.addView(chev, lp(16, 26));
+            group.addView(head, lp(F, 30));
+            groupBody = col();
+            groupBody.setVisibility(verbose ? View.VISIBLE : View.GONE);
+            group.addView(groupBody, margin(F, W, 2, 2, 0, 4));
+            LinearLayout gb = groupBody;
+            press(head, 0, 10, 0, () -> {
+                boolean open = gb.getVisibility() != View.VISIBLE;
+                gb.setVisibility(open ? View.VISIBLE : View.GONE);
+                chev.animate().rotation(open ? 0 : -90).setDuration(150).start();
+                if (open)
+                    enter(gb, 0, -3, 145);
+            });
+            addToStream(group, margin(F, W, 0, 2, 0, 6));
+        }
+        groupCount++;
+        long spent = groupStart > 0 && msgTime > groupStart ? msgTime - groupStart : 0;
+        groupLabel.setText(spent >= 1000 ? "Worked for " + duration(spent)
+                                         : "Worked · " + groupCount + (groupCount == 1 ? " step" : " steps"));
+        groupBody.addView(toolView(value), margin(F, W, 0, 1, 0, 1));
+    }
+    /** A thinking model's reasoning ("seconds\ntext"): collapsed "Thought for 4s", tap to read it. */
+    View thoughtRow(String value) {
+        int nl = value.indexOf('\n');
+        long secs = 0;
+        try { secs = nl > 0 ? Long.parseLong(value.substring(0, nl).trim()) : 0; } catch (Exception ignored) {}
+        String body = nl >= 0 ? value.substring(nl + 1).trim() : value.trim();
+        LinearLayout g = col();
+        LinearLayout head = row();
+        head.addView(ag("sparkle", muted(), 15), lp(18, 26));
+        gap(head, 6);
+        head.addView(label(secs > 0 ? "Thought for " + duration(secs * 1000) : "Thought", ts(13.5f), muted()));
+        gap(head, 4);
+        View chev = ag("chevron", muted(), 15);
+        chev.setRotation(-90);
+        head.addView(chev, lp(16, 26));
+        g.addView(head, lp(F, 30));
+        TextView full = label(body, ts(13.5f), muted());
+        full.setTextIsSelectable(true);
+        full.setLineSpacing(dp(3), 1f);
+        full.setPadding(dp(12), dp(2), 0, dp(4));
+        full.setBackground(null);
+        LinearLayout box = col();
+        View bar = new View(this);
+        bar.setBackgroundColor(LINE);
+        LinearLayout inner = row();
+        inner.addView(bar, lp(2, F));
+        inner.addView(full, weight(0, W));
+        box.addView(inner, lp(F, W));
+        box.setVisibility(View.GONE);
+        g.addView(box, margin(F, W, 8, 2, 0, 4));
+        press(head, 0, 10, 0, () -> {
+            boolean open = box.getVisibility() != View.VISIBLE;
+            box.setVisibility(open ? View.VISIBLE : View.GONE);
+            chev.animate().rotation(open ? 0 : -90).setDuration(150).setInterpolator(ease).start();
+            if (open)
+                enter(box, 0, -3, 145);
+        });
+        return g;
+    }
+    long msgTime, groupStart;
+    static String duration(long ms) {
+        long sec = Math.max(1, ms / 1000);
+        if (sec < 60)
+            return sec + "s";
+        long m = sec / 60, r = sec % 60;
+        if (m < 60)
+            return r == 0 ? m + "m" : m + "m " + r + "s";
+        return (m / 60) + "h " + (m % 60) + "m";
+    }
+    int lastContentIndex() {
+        int n = stream.getChildCount() - 1;
+        if (thinking != null && thinking.getParent() == stream)
+            n = stream.indexOfChild(thinking) - 1;
+        return n;
+    }
+    View toolView(String value) {
+        int space = value.indexOf("  ");
+        String kind = space < 0 ? "tool" : value.substring(0, space);
+        String payload = space < 0 ? value : value.substring(space + 2);
+        String[] parts = payload.split("\n", 2);
+        String output = parts.length > 1 ? parts[1].trim() : "";
+        boolean shell = kind.equals("shell") || kind.equals("bash"),
+                failure = output.startsWith("Permission denied") || output.contains("declined this tool");
+        LinearLayout g = col();
+        LinearLayout top = row();
+        String symbol = shell ? "terminal"
+                : kind.equals("read") ? "file"
+                : kind.equals("write") || kind.equals("edit") || kind.equals("patch") ? "edit"
+                : kind.startsWith("web") ? "globe"
+                : kind.equals("todowrite") || kind.equals("todoread") ? "checklist"
+                : "search";
+        String verb = shell ? "Ran command"
+                : kind.equals("read") ? "Read"
+                : kind.equals("write") ? "Created"
+                : kind.equals("edit") || kind.equals("patch") ? "Edited"
+                : kind.equals("glob") || kind.equals("grep") || kind.equals("list") ? "Searched"
+                : kind.equals("webfetch") ? "Read page"
+                : kind.equals("websearch") ? "Searched the web"
+                : kind.equals("todowrite") ? "Updated task list"
+                : kind.equals("tool") ? "Used a tool" : capitalize(kind);
+        String target = parts[0].trim();
+        if (!shell && (kind.equals("read") || kind.equals("write") || kind.equals("edit") || kind.equals("patch"))) {
+            int slash = target.lastIndexOf('/');
+            if (slash >= 0 && slash < target.length() - 1)
+                target = target.substring(slash + 1);
+        }
+        top.addView(ag(symbol, failure ? RED : muted(), 15), lp(18, 28));
+        gap(top, 8);
+        TextView v = label(verb, ts(13.5f), failure ? RED : NAV);
+        top.addView(v);
+        if (!target.isEmpty() && !kind.equals("tool")) {
+            gap(top, 6);
+            TextView cmd = shell ? mono(target, 12, CODE_FG) : label(target, ts(13.5f), muted());
+            if (shell)
+                cmd.setTextSize(ts(12.5f));
+            oneLine(cmd);
+            top.addView(cmd, weight(0, 28));
+        } else
+            spacer(top);
+        View chev = ag("chevron", DIM, 14);
+        chev.setRotation(-90);
+        top.addView(chev, lp(16, 28));
+        g.addView(top, lp(F, 30));
+        LinearLayout detail = col();
+        detail.setBackground(bg(CODE_BG, 10, LINE));
+        pad(detail, 12, 10);
+        TextView full = mono(payload, 12, failure ? RED : NAV);
+        full.setTextIsSelectable(true);
+        full.setLineSpacing(dp(3), 1f);
+        detail.addView(full);
+        TextView copy = label("Copy", ts(12.5f), LINK);
+        press(copy, 0, 5, 0, () -> { copyText(payload); pulse(copy); });
+        detail.addView(copy, lp(W, 30));
+        detail.setVisibility(View.GONE);
+        g.addView(detail, margin(F, W, 26, 3, 0, 4));
+        g.setPadding(dp(6), 0, dp(6), 0);
+        press(g, 0, 10, 0, () -> {
+            boolean expand = detail.getVisibility() != View.VISIBLE;
+            detail.setVisibility(expand ? View.VISIBLE : View.GONE);
+            chev.animate().rotation(expand ? 0 : -90).setDuration(150).setInterpolator(ease).start();
+            if (expand)
+                enter(detail, 0, -3, 160);
+        });
+        return g;
+    }
+    static String capitalize(String s) {
+        return s == null || s.isEmpty() ? "Tool" : Character.toUpperCase(s.charAt(0)) + s.substring(1);
+    }
+
+    void bubble(String role, String text) {
+        if (stream == null)
+            return;
+        if (role.equals("tool")) {
+            toolRow(redact(text));
+            return;
+        }
+        if (role.equals("thought")) {
+            addToStream(thoughtRow(text), margin(F, W, 0, 2, 0, 6));
+            return;
+        }
+        if (role.equals("artifact")) {
+            if (artifacts == null)
+                return;
+            Artifacts.Item it = artifacts.find(text);
+            if (it != null)
+                addToStream(artifacts.card(it, this::proceedPlan), margin(F, W, 0, 6, 0, 8));
+            return;
+        }
+        if (role.equals("swarm") || role.equals("co")) {
+            addToStream(coCard(text), margin(F, W, 0, 6, 0, 8));
+            return;
+        }
+        if (role.equals("compact")) {
+            addToStream(compactRow(text), margin(F, W, 0, 10, 0, 10));
+            return;
+        }
+        if (role.equals("resume")) {
+            LinearLayout rr = row();
+            TextView n = label(text, ts(13), muted());
+            rr.addView(n, weight(0, W));
+            gap(rr, 10);
+            boolean pending = !prefs.getString(RUN, "").isEmpty();
+            if (pending)
+                rr.addView(primary("Resume", () -> resumeInterrupted(true)));
+            addToStream(rr, margin(F, W, 0, 6, 0, 10));
+            return;
+        }
+        if (role.equals("note")) {
+            TextView n = label(text, sp(13), muted());
+            addToStream(n, margin(F, W, 0, 6, 0, 10));
+            return;
+        }
+        boolean me = role.equals("user"), error = role.equals("error");
+        if (me && text.startsWith(PROCEED)) {
+            LinearLayout pill = row();
+            pill.setBackground(bg(ELEVATED, 22, STRONG_LINE));
+            pad(pill, 14, 10);
+            pill.addView(icon("check", TEXT, 16), lp(20, 20));
+            gap(pill, 8);
+            pill.addView(label("Proceeded with", sp(14.5f), TEXT));
+            gap(pill, 6);
+            pill.addView(ag("doc", LINK, 15), lp(18, 18));
+            gap(pill, 3);
+            pill.addView(label("Implementation Plan", sp(14.5f), LINK));
+            addToStream(pill, margin(F, W, 0, 14, 0, 12));
+            return;
+        }
+        LinearLayout box = col();
+        if (me) {
+            boolean beingEdited = editIdx >= 0 && editIdx == msgIndex && editing();
+            box.setBackground(bg(ELEVATED, 16, beingEdited ? ACCENT : LINE));
+            pad(box, 13, 9);
+        }
+        if (error) {
+            box.addView(caps("Request stopped"));
+            gap(box, 6);
+        }
+        if (!me && !error && text.contains("```")) {
+            Matcher fence = Pattern.compile("(?s)```([^\\n]*)\\n(.*?)```").matcher(text);
+            int at = 0;
+            while (fence.find()) {
+                prose(box, text.substring(at, fence.start()).trim(), false, false);
+                String source = fence.group(2);
+                LinearLayout block = col();
+                block.setBackground(bg(CODE_BG, 12, LINE));
+                LinearLayout bar = row();
+                pad(bar, 12, 0);
+                String lang = fence.group(1).trim();
+                TextView name = mono(lang.isEmpty() ? "code" : lang, 12, muted());
+                oneLine(name);
+                bar.addView(name, weight(0, 34));
+                View copy = ag("copy", muted(), 15);
+                press(copy, 0, 12, 0, () -> { copyText(source); pulse(copy); });
+                copy.setContentDescription("Copy code");
+                bar.addView(copy, lp(34, 32));
+                block.addView(bar);
+                line(block);
+                HorizontalScrollView scroll = new HorizontalScrollView(this);
+                scroll.setHorizontalScrollBarEnabled(false);
+                TextView code = mono(
+                        source.endsWith("\n") ? source.substring(0, source.length() - 1) : source, 13, TEXT);
+                code.setTextSize(sp(13));
+                code.setTextIsSelectable(true);
+                pad(code, 12, 11);
+                scroll.addView(code);
+                block.addView(scroll, lp(F, W));
+                box.addView(block, margin(F, W, 0, 9, 0, 9));
+                at = fence.end();
+            }
+            prose(box, text.substring(at).trim(), false, false);
+        } else
+            prose(box, text, me, error);
+        LinearLayout.LayoutParams p = margin(me ? W : F, W, me ? 48 : 0, me ? 14 : 4, 0, me ? 12 : 8);
+        p.gravity = me ? Gravity.END : Gravity.START;
+        addToStream(box, p);
+        if (me) {
+            // Your own messages: small time, then Copy / Retry / Edit / Branch; long-press adds Delete.
+            int idx = msgIndex;
+            long when = msgTime;
+            LinearLayout acts = row();
+            acts.setGravity(Gravity.CENTER_VERTICAL);
+            if (when > 0) {
+                TextView tm = label(msgClock(when), sp(11), DIM);
+                tm.setPadding(0, 0, dp(4), 0);
+                acts.addView(tm, lp(W, 30));
+            }
+            boolean busy = running && key(project.root.getName(), chatName).equals(runKey);
+            JSONObject self = messages.optJSONObject(idx);
+            String snap = self == null ? "" : self.optString("snap", "");
+            String[][] items = {{"copy", "Copy"}, {"refresh", "Retry"}, {"edit", "Edit"}, {"split", "Branch to new chat"},
+                    {"history", "Revert to before this message"}};
+            for (String[] it : items) {
+                String k = it[0];
+                View sv = k.equals("history") ? sym("history", muted(), 15) : null;
+                View b = sv != null ? sv : icon(it[0], muted(), 15);
+                press(b, 0, 14, 0, () -> {
+                    if (k.equals("copy")) { copyText(text); pulse(b); }
+                    else if (k.equals("refresh")) retryFrom(idx);
+                    else if (k.equals("edit")) editMessage(idx);
+                    else if (k.equals("history")) revertTo(idx);
+                    else branchFrom(idx);
+                });
+                b.setContentDescription(it[1]);
+                if (busy && (k.equals("refresh") || k.equals("edit")))
+                    b.setAlpha(.45f); // still tappable; asks to stop the run first
+                acts.addView(b, lp(30, 30));
+            }
+            LinearLayout.LayoutParams ap = margin(W, W, 0, -10, 0, 6);
+            ap.gravity = Gravity.END;
+            addToStream(acts, ap);
+            box.setOnLongClickListener(v -> {
+                String[] lo = {"Copy", "Retry", "Edit", "Branch to new chat", "Revert", "Delete"};
+                menu(null, lo, i -> {
+                    String c = lo[i];
+                    if (c.equals("Copy")) copyText(text);
+                    else if (c.equals("Retry")) retryFrom(idx);
+                    else if (c.equals("Edit")) editMessage(idx);
+                    else if (c.startsWith("Branch")) branchFrom(idx);
+                    else if (c.equals("Revert")) revertTo(idx);
+                    else deleteMessage(idx);
+                });
+                return true;
+            });
+        }
+    }
+    // ------------------------------------------------------------------ version history (built in, no git needed)
+    /** Puts the project's files back to a saved version, after showing what changes; the current state is saved first. */
+    void restoreTo(String snapId, String what) {
+        if (running) {
+            afterStop(() -> restoreTo(snapId, what));
+            return;
+        }
+        if (!idle(() -> restoreTo(snapId, what)))
+            return;
+        History h = new History(project);
+        History.Snap s = h.get(snapId);
+        if (s == null) {
+            alert("Restore", "This version is no longer kept.");
+            return;
+        }
+        List<String> d;
+        try {
+            d = h.diff(s);
+        } catch (IOException e) {
+            alert("Restore", message(e));
+            return;
+        }
+        if (d.isEmpty() && !project.pending()) {
+            alert("Restore", "The files are already like this.");
+            return;
+        }
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < Math.min(12, d.size()); i++)
+            b.append(d.get(i).startsWith("+ ") ? "Remove " : d.get(i).startsWith("- ") ? "Bring back " : "Change ")
+             .append(d.get(i).substring(2)).append('\n');
+        if (d.size() > 12) b.append("…and ").append(d.size() - 12).append(" more\n");
+        b.append("\nThe current files are saved first, so this can be undone from History.");
+        confirm("Restore files " + what + "?", b.toString().trim(), "Restore", () -> job("Restoring files", false,
+                () -> h.restore(snapId), () -> {
+                    changed = new ArrayList<>();
+                    if (!chatName.isEmpty()) {
+                        record("note", "↺ Files restored " + what);
+                        saveChat();
+                    }
+                    render();
+                }));
+    }
+    /** App-style checkbox row: rounded square that fills with a check, whole row tappable. */
+    View checkRow(String text, String sub, boolean on, java.util.function.Consumer<Boolean> changed) {
+        final boolean[] st = {on};
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        pad(r, 4, 10);
+        FrameLayout box = new FrameLayout(this);
+        View tick = icon("check", 0xff111114, 14);
+        box.addView(tick, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        Runnable paint = () -> {
+            box.setBackground(bg(st[0] ? 0xffffffff : 0, 6, st[0] ? 0 : STRONG_LINE));
+            tick.setVisibility(st[0] ? View.VISIBLE : View.INVISIBLE);
+        };
+        paint.run();
+        r.addView(box, lp(20, 20));
+        gap(r, 12);
+        LinearLayout t = col();
+        t.addView(label(text, ts(14.5f), TEXT));
+        if (sub != null && !sub.isEmpty()) {
+            gap(t, 2);
+            t.addView(label(sub, ts(12.5f), muted()));
+        }
+        r.addView(t, weight(0, W));
+        r.setOnClickListener(v -> {
+            st[0] = !st[0];
+            paint.run();
+            changed.accept(st[0]);
+        });
+        return r;
+    }
+    /**
+     * Revert: the conversation goes back to before this message (it and everything after it are removed and its text
+     * returns to the message box); with the box ticked the project's files go back to how they were then too.
+     */
+    void revertTo(int idx) {
+        JSONObject m = messages.optJSONObject(idx);
+        if (m == null)
+            return;
+        String snap = m.optString("snap", "");
+        String text = m.optString("text").replaceAll("(?m)^📎 .*$", "").trim();
+        final boolean[] files = {!snap.isEmpty()};
+        LinearLayout body = col();
+        if (!snap.isEmpty())
+            body.addView(checkRow("Revert files too", "Project files go back to how they were before this message",
+                    true, v -> files[0] = v));
+        else
+            body.addView(label("Files can't be reverted for this message (sent before history was kept).", ts(13), muted()));
+        String key = key(project.root.getName(), chatName);
+        dialog("Revert to before this message?", "This message and everything after it are removed from the chat. Its "
+                        + "text goes back in the message box.", body, null, null, "Cancel", "Revert", true, () -> {
+            Runnable go = () -> {
+                if (!key(project.root.getName(), chatName).equals(key))
+                    return;
+                messages = before(idx);
+                session = "";
+                editIdx = -1;
+                writeChatNow();
+                draft = text;
+                if (composer != null)
+                    composer.setText(text);
+                if (files[0] && !snap.isEmpty()) {
+                    History h = new History(project);
+                    job("Reverting files", false, () -> h.restore(snap), () -> {
+                        changed = new ArrayList<>();
+                        render();
+                    });
+                } else
+                    render();
+            };
+            if (running)
+                afterStop(go);
+            else if (idle(go))
+                go.run();
+            return true;
+        });
+    }
+    /** The project's saved versions, newest first; tap one to restore it. */
+    void historySheet() {
+        List<History.Snap> l = new History(project).list();
+        if (l.isEmpty()) {
+            alert("History", "No saved versions yet. One is kept before every agent turn and after each change.");
+            return;
+        }
+        int n = Math.min(l.size(), 80);
+        String[] opts = new String[n];
+        java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT);
+        for (int i = 0; i < n; i++) {
+            History.Snap s = l.get(i);
+            String lab = s.label.length() > 46 ? s.label.substring(0, 45) + "…" : s.label;
+            opts[i] = df.format(new Date(s.t)) + "  ·  " + (lab.isEmpty() ? s.files.size() + " files" : lab);
+        }
+        menu("History · " + project.root.getName(), opts, i -> restoreTo(l.get(i).id, "to " + df.format(new Date(l.get(i).t))));
+    }
+    /** "14:59" today, "Yesterday 14:59", else "28 Dec 14:59". */
+    String msgClock(long t) {
+        java.util.Calendar now = java.util.Calendar.getInstance(), c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(t);
+        String hm = new java.text.SimpleDateFormat(android.text.format.DateFormat.is24HourFormat(this) ? "HH:mm" : "h:mm a",
+                Locale.getDefault()).format(new java.util.Date(t));
+        int dn = now.get(java.util.Calendar.DAY_OF_YEAR), dc = c.get(java.util.Calendar.DAY_OF_YEAR);
+        boolean sameYear = now.get(java.util.Calendar.YEAR) == c.get(java.util.Calendar.YEAR);
+        if (sameYear && dn == dc) return hm;
+        if (sameYear && dn - dc == 1) return "Yesterday " + hm;
+        return new java.text.SimpleDateFormat(sameYear ? "d MMM" : "d MMM yyyy", Locale.getDefault())
+                .format(new java.util.Date(t)) + " " + hm;
+    }
+    /** Run this message again: drop it and everything after, then send it fresh. */
+    void retryFrom(int idx) {
+        if (running) {
+            afterStop(() -> retryFrom(idx));
+            return;
+        }
+        if (!idle(() -> retryFrom(idx)))
+            return;
+        JSONObject m = messages.optJSONObject(idx);
+        if (m == null) return;
+        String text = m.optString("text").replaceAll("(?m)^📎 .*$", "").trim();
+        if (text.isEmpty()) return;
+        messages = before(idx);
+        session = "";
+        writeChatNow();
+        submitText(text);
+    }
+    /** New chat holding the conversation up to this message and its reply; the original stays as it is. */
+    void branchFrom(int idx) {
+        if (chatName.isEmpty()) return;
+        try {
+            saveChat();
+            int end = messages.length();
+            for (int i = idx + 1; i < messages.length(); i++) {
+                JSONObject m = messages.optJSONObject(i);
+                if (m != null && "user".equals(m.optString("role"))) { end = i; break; }
+            }
+            JSONArray part = before(end);
+            File dir = chats();
+            JSONObject o = new JSONObject(Project.read(new File(dir, chatName)));
+            String name = System.currentTimeMillis() + ".json";
+            String t = chatTitle.isEmpty() ? "conversation" : chatTitle;
+            o.put("title", "Branch of " + t);
+            o.put("session", "");
+            o.put("pinned", false);
+            o.put("ctx", 0);
+            o.put("messages", part);
+            Project.write(new File(dir, name), o.toString());
+            openConversation(project.root.getName(), name);
+            {}
+        } catch (Exception e) {
+            alert("Branch", message(e));
+        }
+    }
+    int msgIndex = -1;
+    final List<Runnable> afterRunQueue = new ArrayList<>();
+    /** Runs fn once the current agent run has ended (immediately when nothing runs). */
+    void afterRun(Runnable fn) {
+        if (!running) { fn.run(); return; }
+        afterRunQueue.add(fn);
+    }
+    /** Stops the current run, then runs fn: actions on a chat never get blocked by "stop first". */
+    void afterStop(Runnable fn) {
+        if (!running) { fn.run(); return; }
+        afterRunQueue.add(fn);
+        engine.cancel();
+        setThinking("Stopping…");
+    }
+    JSONArray before(int idx) {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < Math.min(idx, messages.length()); i++) out.put(messages.opt(i));
+        return out;
+    }
+    void writeChatNow() {
+        if (messages.length() > 0) {
+            saveChat();
+            return;
+        }
+        if (chatName.isEmpty())
+            return;
+        try {
+            File f = Project.child(chats(), chatName);
+            Project.write(f, new JSONObject().put("title", chatTitle).put("pinned", chatPinned)
+                                     .put("preset", policy.override).put("session", "").put("messages", messages).toString());
+        } catch (Exception ignored) {
+        }
+    }
+    /**
+     * Edit: no confirmation. The message text goes into the composer with an "Editing message · Cancel" bar; the
+     * original and every later turn stay untouched until the edited text is sent. Cancel restores the draft.
+     */
+    int editIdx = -1;
+    String editKey = "", editSavedDraft = "";
+    boolean editing() {
+        if (editIdx < 0)
+            return false;
+        if (project == null || !editKey.equals(key(project.root.getName(), chatName)) || editIdx >= messages.length()) {
+            editIdx = -1;
+            return false;
+        }
+        return true;
+    }
+    /** Opens the message in the composer. Nothing stops or changes until the edited message is sent. */
+    void editMessage(int idx) {
+        JSONObject m = messages.optJSONObject(idx);
+        if (m == null)
+            return;
+        String text = m.optString("text").replaceAll("(?m)^📎 .*$", "").trim();
+        if (!editing())
+            editSavedDraft = composer != null ? composer.getText().toString() : draft;
+        editIdx = idx;
+        editKey = key(project.root.getName(), chatName);
+        draft = text;
+        if (composer != null)
+            composer.setText(text);
+        render();
+        if (composer != null) {
+            composer.setSelection(composer.getText().length());
+            focus(composer);
+        }
+    }
+    void cancelEdit() {
+        editIdx = -1;
+        draft = editSavedDraft;
+        if (composer != null)
+            composer.setText(editSavedDraft);
+        editSavedDraft = "";
+        hideIme();
+        render();
+    }
+    View editBar() {
+        LinearLayout bar = row();
+        bar.setBackground(bg(0xff0f1522, 12, 0xff22304a));
+        bar.setPadding(dp(12), 0, dp(6), 0);
+        bar.addView(icon("edit", BLUE, 15), lp(18, 34));
+        gap(bar, 8);
+        bar.addView(label("Editing message", ts(13.5f), TEXT), weight(0, W));
+        TextView cancel = label("Cancel", ts(13.5f), LINK);
+        pad(cancel, 10, 6);
+        press(cancel, 0, 12, 0, this::cancelEdit);
+        bar.addView(cancel);
+        return bar;
+    }
+    /** Delete one of your messages together with the agent's replies to it. */
+    void deleteMessage(int idx) {
+        if (running) {
+            afterStop(() -> deleteMessage(idx));
+            return;
+        }
+        confirm("Delete message?", "Your message and the agent’s replies to it are removed from this conversation.",
+                "Delete", () -> {
+                    JSONArray out = new JSONArray();
+                    int end = nextUser(idx);
+                    for (int i = 0; i < messages.length(); i++)
+                        if (i < idx || i >= end)
+                            out.put(messages.opt(i));
+                    messages = out;
+                    session = "";
+                    writeChatNow();
+                    render();
+                });
+    }
+    int nextUser(int idx) {
+        for (int i = idx + 1; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role")))
+                return i;
+        }
+        return messages.length();
+    }
+    /** True while the app is on screen (Android lets only a visible app open the browser by itself). */
+    static volatile boolean visible;
+    /** Last chat the engine was warmed for, so opening/typing in it boots its server only once. */
+    String warmedFor = "";
+    /** Boots the OpenCode server for this chat before the first message, so that message starts at once. */
+    /** Name a new chat will get when its first message is sent, so its engine can be warmed while it is typed. */
+    String draftChat = "";
+    void prewarmChat() {
+        if (!online || running || busy || engine == null || project == null)
+            return;
+        if (chatName.isEmpty() && draftChat.isEmpty())
+            draftChat = System.currentTimeMillis() + ".json";
+        String name = chatName.isEmpty() ? draftChat : chatName;
+        String k = key(project.root.getName(), name) + "|" + settings.id() + "|" + policy.preset();
+        if (k.equals(warmedFor))
+            return;
+        warmedFor = k;
+        try {
+            File brain = Artifacts.brain(chats(), name);
+            engine.prewarm(project, settings, false, policy, brain);
+        } catch (Exception ignored) {
+        }
+    }
+    /** Note recorded instead of "Resumed after restart" for the next resuming send. */
+    String resumeNote;
+    static final String CONTINUE_LIMIT = "Your last turn stopped on the model's usage limit. Continue exactly where you "
+            + "stopped (check what you already did first) and finish what was asked.";
+    /** Continue: resume the stopped turn in the same session instead of starting the request over. */
+    void continueLast() {
+        if (running) {
+            afterStop(this::continueLast);
+            return;
+        }
+        if (!idle(() -> continueLast()))
+            return;
+        resuming = true;
+        resumeNote = "↻ Continued";
+        try {
+            send(session.isEmpty() ? "Your last turn stopped on the model's usage limit. Continue my last request from "
+                    + "where the conversation above stopped (check what is already done first):\n\n" + lastUserText()
+                                   : CONTINUE_LIMIT);
+        } finally {
+            resuming = false;
+        }
+    }
+    String lastUserText() {
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role")))
+                return m.optString("text").replaceAll("(?m)^📎 .*$", "").trim();
+        }
+        return "";
+    }
+    private static long freeProbedAt;
+    /** Checks every free model's limit (at most every 10 minutes) for the picker. Blocking; call off the UI thread. */
+    void probeFreeModels() {
+        if (engine == null || System.currentTimeMillis() - freeProbedAt < 10 * 60_000L)
+            return;
+        freeProbedAt = System.currentTimeMillis();
+        for (Catalog.Model m : new ArrayList<>(engine.catalog.all))
+            if (m.free() && m.chat() && !m.retired())
+                Limits.probe(m.provider.id, m.id);
+    }
+    /** Under a usage-limit error: when the model's limit resets, and Continue. */
+    View limitRow() {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView when = label("", ts(13), muted());
+        oneLine(when);
+        r.addView(when, weight(0, W));
+        String full = settings.id();
+        Runnable show = () -> {
+            long at = Limits.resetAt(full);
+            when.setText(at > 0 ? Limits.describe(at) : Limits.free(settings.provider, settings.model) ? "" : "Usage limit reached");
+        };
+        show.run();
+        Thread t = new Thread(() -> {
+            if (Limits.free(settings.provider, settings.model) && Limits.resetAt(full) == 0)
+                Limits.probe(settings.provider, settings.model);
+            runOnUiThread(show);
+            probeFreeModels(); // so the picker can show which free models still work
+        }, "owl-limit");
+        t.setDaemon(true);
+        t.start();
+        gap(r, 10);
+        TextView sw = label("Switch model", ts(13.5f), TEXT);
+        pad(sw, 14, 6);
+        press(sw, 0, 16, STRONG_LINE, this::modelSheet);
+        r.addView(sw, lp(W, W));
+        gap(r, 8);
+        TextView go = label("Continue", ts(13.5f), TEXT);
+        pad(go, 14, 6);
+        press(go, CONTROL, 16, STRONG_LINE, this::continueLast);
+        go.setContentDescription("Continue the stopped request");
+        r.addView(go, lp(W, W));
+        return r;
+    }
+    /** Retry: rewind to the last prompt and run it again. */
+    void retryLast() {
+        if (running || !idle(() -> retryLast()))
+            return;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role"))) {
+                String text = m.optString("text").replaceAll("(?m)^📎 .*$", "").trim();
+                if (text.isEmpty())
+                    return;
+                messages = before(i);
+                session = "";
+                writeChatNow();
+                submitText(text);
+                return;
+            }
+        }
+    }
+    void prose(LinearLayout box, String text, boolean me, boolean error) {
+        if (text.isEmpty())
+            return;
+        if (me || error || text.length() > 32000) {
+            proseText(box, text, me, error, false);
+            return;
+        }
+        // Block pass: GitHub tables and --- rules become native views; everything else is rendered text.
+        String[] lines = text.split("\n", -1);
+        StringBuilder chunk = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            String ln = lines[i];
+            if (i + 1 < lines.length && ln.indexOf('|') >= 0 && lines[i + 1].indexOf('|') >= 0
+                    && MD_TABLE_SEP.matcher(lines[i + 1]).matches()) {
+                List<String> head = mdCells(ln);
+                List<String> sep = mdCells(lines[i + 1]);
+                if (!head.isEmpty() && sep.size() == head.size()) {
+                    List<List<String>> rows = new ArrayList<>();
+                    int j = i + 2;
+                    while (j < lines.length && !lines[j].trim().isEmpty() && lines[j].indexOf('|') >= 0) {
+                        rows.add(mdCells(lines[j]));
+                        j++;
+                    }
+                    proseText(box, chunk.toString().trim(), false, false, true);
+                    chunk.setLength(0);
+                    box.addView(mdTable(head, sep, rows), margin(F, W, 0, 8, 0, 8));
+                    i = j - 1;
+                    continue;
+                }
+            }
+            if (MD_RULE.matcher(ln).matches()) {
+                // GFM would read "Text\n---" as a setext heading; agents mean a rule, so it is always a rule here.
+                proseText(box, chunk.toString().trim(), false, false, true);
+                chunk.setLength(0);
+                View rule = new View(this);
+                rule.setBackgroundColor(LINE);
+                box.addView(rule, margin(F, 0, 0, 10, 0, 10));
+                rule.getLayoutParams().height = Math.max(1, dp(.8f));
+                continue;
+            }
+            chunk.append(ln).append('\n');
+        }
+        proseText(box, chunk.toString().trim(), false, false, true);
+    }
+    void proseText(LinearLayout box, String text, boolean me, boolean error, boolean md) {
+        if (text.isEmpty())
+            return;
+        TextView v = label("", ts(14.5f), error ? RED : TEXT);
+        v.setLineSpacing(dp(4), 1);
+        v.setTextIsSelectable(!me); // your own bubbles: tap = actions, long-press = menu (Copy is there)
+        v.setText(md ? markdown(text) : text);
+        if (md)
+            mdLinks(v);
+        box.addView(v);
+    }
+
+    // ------------------------------------------------------------------ markdown (chat)
+    static final Pattern MD_TABLE_SEP =
+            Pattern.compile("^\\s*\\|?\\s*:?-{1,}:?\\s*(\\|\\s*:?-{1,}:?\\s*)*\\|?\\s*$");
+    static final Pattern MD_RULE = Pattern.compile("^\\s{0,3}([-*_])(\\s*\\1){2,}\\s*$");
+    static final Pattern MD_INLINE = Pattern.compile("\u0060([^\u0060\\n]+)\u0060|\\*\\*(.+?)\\*\\*|__(.+?)__"
+            + "|~~(.+?)~~|\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\)|(?<![\\w*])\\*(?![\\s*])([^*\\n]+?)(?<!\\s)\\*(?![\\w*])");
+
+    /** Split a table row into cells: outer pipes dropped, \| kept literal, pipes inside `code` ignored. */
+    static List<String> mdCells(String row) {
+        String t = row.trim();
+        if (t.startsWith("|"))
+            t = t.substring(1);
+        if (t.endsWith("|") && !t.endsWith("\\|"))
+            t = t.substring(0, t.length() - 1);
+        List<String> out = new ArrayList<>();
+        StringBuilder cell = new StringBuilder();
+        boolean code = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '\\' && i + 1 < t.length() && t.charAt(i + 1) == '|') {
+                cell.append('|');
+                i++;
+            } else if (c == '\u0060') {
+                code = !code;
+                cell.append(c);
+            } else if (c == '|' && !code) {
+                out.add(cell.toString().trim());
+                cell.setLength(0);
+            } else
+                cell.append(c);
+        }
+        out.add(cell.toString().trim());
+        return out;
+    }
+    /** Compact native GitHub table: scrolls sideways, medium header, hairline grid, rounded 12dp. */
+    View mdTable(List<String> head, List<String> sep, List<List<String>> rows) {
+        int cols = head.size();
+        int[] align = new int[cols];
+        for (int c = 0; c < cols; c++) {
+            String s = sep.get(c).trim();
+            boolean l = s.startsWith(":"), r = s.endsWith(":");
+            align[c] = l && r ? Gravity.CENTER_HORIZONTAL : r ? Gravity.END : Gravity.START;
+        }
+        int px = Math.max(1, dp(.8f));
+        TableLayout table = new TableLayout(this);
+        table.setStretchAllColumns(true);
+        GradientDrawable hl = new GradientDrawable();
+        hl.setColor(LINE);
+        hl.setSize(px, px);
+        table.setDividerDrawable(hl);
+        table.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
+        List<List<String>> all = new ArrayList<>();
+        all.add(head);
+        all.addAll(rows);
+        for (int r = 0; r < all.size(); r++) {
+            List<String> cells = all.get(r);
+            boolean header = r == 0;
+            TableRow tr = new TableRow(this);
+            if (header)
+                tr.setBackgroundColor(0xff151518);
+            for (int c = 0; c < cols; c++) {
+                String cell = c < cells.size() ? cells.get(c) : "";
+                TextView t = label("", ts(13), header ? TEXT : NAV);
+                SpannableStringBuilder sb = new SpannableStringBuilder();
+                mdInline(sb, cell);
+                t.setText(sb);
+                if (header)
+                    t.setTypeface(MEDIUM);
+                t.setGravity(Gravity.TOP | align[c]);
+                t.setLineSpacing(dp(2), 1);
+                t.setMinWidth(dp(48));
+                t.setMaxWidth(dp(240));
+                t.setPadding(dp(10), dp(7), dp(10), dp(7));
+                t.setTextIsSelectable(true);
+                mdLinks(t);
+                if (c < cols - 1) {
+                    // right hairline only: stroke box pushed out on the other three sides
+                    GradientDrawable edge = new GradientDrawable();
+                    edge.setColor(0);
+                    edge.setStroke(px, LINE);
+                    t.setBackground(new android.graphics.drawable.InsetDrawable(edge, -px * 2, -px * 2, 0, -px * 2));
+                }
+                tr.addView(t, new TableRow.LayoutParams(W, F));
+            }
+            table.addView(tr, new TableLayout.LayoutParams(F, W));
+        }
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setFillViewport(true);
+        hs.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        hs.addView(table, new HorizontalScrollView.LayoutParams(W, W));
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(bg(PANEL, 12, LINE));
+        frame.setClipToOutline(true);
+        frame.setPadding(px, px, px, px);
+        frame.addView(hs, new FrameLayout.LayoutParams(F, W));
+        return frame;
+    }
+    /** Inline markdown: `code`, **bold**, *italic*, ~~strike~~, [links](url). */
+    void mdInline(SpannableStringBuilder out, String src) {
+        Matcher m = MD_INLINE.matcher(src);
+        int last = 0;
+        while (m.find()) {
+            out.append(src, last, m.start());
+            int s = out.length();
+            if (m.group(1) != null) {
+                // inline code: hair spaces keep the drawn background off neighbouring letters
+                out.append("\u200a");
+                int cs = out.length();
+                out.append(m.group(1));
+                inlineCode(out, cs);
+                out.append("\u200a");
+            } else if (m.group(2) != null || m.group(3) != null) {
+                mdInline(out, m.group(2) != null ? m.group(2) : m.group(3));
+                out.setSpan(new TypefaceSpan(MEDIUM), s, out.length(), 17); // medium, never synthetic bold
+            } else if (m.group(4) != null) {
+                mdInline(out, m.group(4));
+                out.setSpan(new StrikethroughSpan(), s, out.length(), 17);
+            } else if (m.group(5) != null) {
+                mdInline(out, m.group(5));
+                String url = m.group(6);
+                out.setSpan(new ClickableSpan() {
+                    public void onClick(View w) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                        } catch (Exception e) {
+                            tip("Can’t open link");
+                        }
+                    }
+                    public void updateDrawState(TextPaint p) {
+                        p.setColor(LINK);
+                        p.setUnderlineText(false);
+                    }
+                }, s, out.length(), 17);
+            } else {
+                mdInline(out, m.group(7));
+                out.setSpan(new StyleSpan(Typeface.ITALIC), s, out.length(), 17);
+            }
+            last = m.end();
+        }
+        out.append(src, last, src.length());
+    }
+    /** Selectable text keeps long-press selection; a quick tap on a link opens it. */
+    void mdLinks(TextView v) {
+        CharSequence t = v.getText();
+        if (!(t instanceof Spanned) || ((Spanned) t).getSpans(0, t.length(), ClickableSpan.class).length == 0)
+            return;
+        final float[] down = new float[3];
+        v.setOnTouchListener((w, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                down[0] = e.getX();
+                down[1] = e.getY();
+                down[2] = e.getEventTime();
+            } else if (e.getAction() == MotionEvent.ACTION_UP && e.getEventTime() - down[2] < 400
+                    && Math.abs(e.getX() - down[0]) < dp(8) && Math.abs(e.getY() - down[1]) < dp(8)) {
+                Layout l = v.getLayout();
+                CharSequence txt = v.getText();
+                if (l == null || !(txt instanceof Spanned))
+                    return false;
+                int x = (int) e.getX() - v.getTotalPaddingLeft() + v.getScrollX();
+                int y = (int) e.getY() - v.getTotalPaddingTop() + v.getScrollY();
+                int line = l.getLineForVertical(y);
+                if (x < l.getLineLeft(line) || x > l.getLineRight(line))
+                    return false;
+                int off = l.getOffsetForHorizontal(line, x);
+                ClickableSpan[] hit = ((Spanned) txt).getSpans(off, off, ClickableSpan.class);
+                if (hit.length > 0) {
+                    hit[0].onClick(v);
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+    /** List marker drawn in the margin so wrapped lines hang cleanly under the text. */
+    final class MdListSpan implements LeadingMarginSpan {
+        final int indent, level;
+        final String number;
+        MdListSpan(int level, String number) {
+            this.level = level;
+            this.number = number;
+            this.indent = dp(number == null ? 16 : 22) + level * dp(16);
+        }
+        public int getLeadingMargin(boolean first) {
+            return indent;
+        }
+        public void drawLeadingMargin(Canvas c, Paint p, int x, int dir, int top, int baseline, int bottom,
+                CharSequence text, int start, int end, boolean first, Layout layout) {
+            if (!first || ((Spanned) text).getSpanStart(this) != start)
+                return;
+            Paint.Style st = p.getStyle();
+            int col = p.getColor();
+            p.setColor(muted());
+            float left = x + dir * level * dp(16);
+            if (number == null) {
+                p.setStyle(Paint.Style.FILL);
+                Paint.FontMetrics fm = p.getFontMetrics();
+                float cy = baseline + (fm.ascent + fm.descent) / 2f;
+                float r = level == 0 ? dp(2.4f) : dp(2f);
+                if (level > 0) {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(dp(1f));
+                }
+                c.drawCircle(left + dir * dp(5), cy, r, p);
+            } else
+                c.drawText(number, left, baseline, p);
+            p.setStyle(st);
+            p.setColor(col);
+        }
+    }
+    CharSequence markdown(String source) {
+        if (source != null && source.contains("<speak")) // spoken copy for the call voice, never shown
+            source = source.replaceAll("(?s)\\s*<speak[^>]*>.*?(</speak>|$)", "").trim();
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        String[] lines = source.split("\n", -1);
+        Pattern heading = Pattern.compile("^\\s{0,3}(#{1,6})\\s+(.*?)\\s*#*\\s*$");
+        Pattern bullet = Pattern.compile("^(\\s*)[-*+]\\s+(.*)$");
+        Pattern number = Pattern.compile("^(\\s*)(\\d{1,3})[.)]\\s+(.*)$");
+        boolean fence = false, blank = false;
+        int fenceStart = 0;
+        for (int i = 0; i < lines.length; i++) {
+            String ln = lines[i];
+            int s = out.length();
+            if (ln.trim().startsWith("\u0060\u0060\u0060")) {
+                if (!fence) {
+                    fence = true;
+                    fenceStart = s;
+                } else {
+                    fence = false;
+                    if (out.length() > fenceStart) {
+                        int e = out.length() - (out.charAt(out.length() - 1) == '\n' ? 1 : 0);
+                        out.setSpan(new TypefaceSpan("monospace"), fenceStart, e, 17);
+                        out.setSpan(new ForegroundColorSpan(CODE_FG), fenceStart, e, 17);
+                        out.setSpan(new BackgroundColorSpan(0xff17181b), fenceStart, e, 17);
+                        out.setSpan(new RelativeSizeSpan(.92f), fenceStart, e, 17);
+                    }
+                }
+                continue;
+            }
+            if (fence) {
+                out.append(ln).append('\n');
+                continue;
+            }
+            if (ln.trim().isEmpty()) {
+                if (blank || out.length() == 0)
+                    continue;
+                blank = true;
+                out.append('\n');
+                out.setSpan(new RelativeSizeSpan(.5f), s, out.length(), 17);
+                continue;
+            }
+            blank = false;
+            if (MD_RULE.matcher(ln).matches())
+                continue; // chat draws rules as views; elsewhere a blank gap is enough
+            Matcher m;
+            if ((m = heading.matcher(ln)).matches()) {
+                mdInline(out, m.group(2));
+                int lv = m.group(1).length();
+                out.setSpan(new TypefaceSpan(MEDIUM), s, out.length(), 17);
+                // Type scale against the 14.5 body: H1 18, H2 16.5, H3 15, H4+ body size
+                float rel = lv == 1 ? 18f / 14.5f : lv == 2 ? 16.5f / 14.5f : lv == 3 ? 15f / 14.5f : 1f;
+                out.setSpan(new RelativeSizeSpan(rel), s, out.length(), 17);
+            } else if ((m = bullet.matcher(ln)).matches() && !MD_RULE.matcher(ln).matches()) {
+                int level = Math.min(3, m.group(1).replace("\t", "  ").length() / 2);
+                String body = m.group(2);
+                if (body.startsWith("[ ] ") || body.startsWith("[x] ") || body.startsWith("[X] "))
+                    body = (body.charAt(1) == ' ' ? "\u2610 " : "\u2611 ") + body.substring(4);
+                mdInline(out, body);
+                out.append('\n');
+                out.setSpan(new MdListSpan(level, null), s, out.length(), 17);
+                continue;
+            } else if ((m = number.matcher(ln)).matches()) {
+                int level = Math.min(3, m.group(1).replace("\t", "  ").length() / 2);
+                mdInline(out, m.group(3));
+                out.append('\n');
+                out.setSpan(new MdListSpan(level, m.group(2) + "."), s, out.length(), 17);
+                continue;
+            } else if (ln.startsWith(">")) {
+                mdInline(out, ln.replaceFirst("^>\\s?", ""));
+                out.append('\n');
+                out.setSpan(new QuoteSpan(STRONG_LINE, dp(2), dp(10)), s, out.length(), 17);
+                out.setSpan(new ForegroundColorSpan(NAV), s, out.length(), 17);
+                continue;
+            } else
+                mdInline(out, ln);
+            out.append('\n');
+        }
+        while (out.length() > 0 && out.charAt(out.length() - 1) == '\n')
+            out.delete(out.length() - 1, out.length());
+        return out;
+    }
+
+    // ------------------------------------------------------------------ thinking line (shimmer)
+    void showThinking() {
+        if (stream == null)
+            return;
+        CoMode liveCo = CoMode.current;
+        if (liveCo != null && liveCo.live && running && project != null
+                && liveCo.chatKey.equals(key(project.root.getName(), chatName))) {
+            hideThinking(); // the Co status row above the composer shows the live state
+            return;
+        }
+        if (thinking == null) {
+            TextView t = label(thinkingText, sp(14.5f), muted());
+            ValueAnimator va = ValueAnimator.ofFloat(-.3f, 1.3f);
+            va.setDuration(1500);
+            va.setRepeatCount(ValueAnimator.INFINITE);
+            va.addUpdateListener(a -> {
+                float w = t.getWidth();
+                if (w <= 0)
+                    return;
+                float f = (Float) a.getAnimatedValue();
+                t.getPaint().setShader(new LinearGradient(w * f - w * .35f, 0, w * f + w * .35f, 0,
+                        new int[] {muted(), 0xffffffff, muted()}, null, Shader.TileMode.CLAMP));
+                t.invalidate();
+            });
+            t.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                public void onViewAttachedToWindow(View v) {
+                    va.start();
+                }
+                public void onViewDetachedFromWindow(View v) {
+                    va.cancel();
+                }
+            });
+            thinking = t;
+            stream.addView(t, margin(F, 32, 0, 4, 0, 10));
+        }
+        thinking.setText(Prefs.knowledgeWork() && !liveProgress.isEmpty() ? liveProgress : thinkingText);
+    }
+    void setThinking(String text) {
+        thinkingText = text;
+        if (VoiceCall.active != null)
+            VoiceCall.active.onProgress(liveProgress.isEmpty() ? text : liveProgress);
+        if (running && !(CoMode.current != null && CoMode.current.live))
+            PocketService.update(this, "Responding…", liveProgress.isEmpty() ? text : liveProgress);
+        if (thinking != null)
+            thinking.setText(Prefs.knowledgeWork() && !liveProgress.isEmpty() ? liveProgress : text);
+    }
+    void hideThinking() {
+        if (thinking != null && thinking.getParent() == stream && stream != null)
+            stream.removeView(thinking);
+        thinking = null;
+    }
+
+    // ------------------------------------------------------------------ composer
+    View sendButton;
+
+    View composerCard(boolean home) {
+        // Composer: an outer halo ring around the rounded message box.
+        LinearLayout outer = col();
+        outer.setBackground(bg(0xff0d0d11, 26, 0xff1b1b1d));
+        outer.setPadding(dp(5), dp(5), dp(5), dp(5));
+        LinearLayout panel = col();
+        panel.setBackground(bg(0xff131317, 21, 0xff26262a));
+        panel.setPadding(dp(12), dp(2), dp(8), dp(6));
+        outer.addView(panel, lp(F, W));
+        LinearLayout suggest = col();
+        suggest.setVisibility(View.GONE);
+        panel.addView(suggest, lp(F, W));
+        if (!uploads.isEmpty()) {
+            LinearLayout a = row();
+            for (File f : new ArrayList<>(uploads)) {
+                TextView chip = label(f.getName() + "  ×", sp(13), TEXT);
+                pad(chip, 12, 6);
+                press(chip, CONTROL, 14, 0, () -> {
+                    uploads.remove(f);
+                    render();
+                });
+                a.addView(chip, margin(W, W, 0, 0, 6, 0));
+            }
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(a);
+            panel.addView(hs, margin(F, W, 4, 4, 4, 2));
+        }
+        EditText e = new EditText(this);
+        composer = e;
+        e.setHint("Ask anything, @ to mention, / for actions");
+        e.setTextSize(ts(15.5f));
+        e.setTypeface(SANS);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(muted());
+        e.setBackground(null);
+        e.setSaveEnabled(false);
+        boolean enterSends = Prefs.bool(Prefs.ENTER_SENDS, false);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                | (enterSends ? 0 : InputType.TYPE_TEXT_FLAG_MULTI_LINE));
+        e.setHorizontallyScrolling(false);
+        e.setMaxLines(6);
+        e.setGravity(Gravity.TOP | Gravity.START);
+        if (enterSends) {
+            e.setImeOptions(EditorInfo.IME_ACTION_SEND);
+            e.setOnEditorActionListener((v, action, ev) -> {
+                if (action == EditorInfo.IME_ACTION_SEND
+                        || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                    submit();
+                    return true;
+                }
+                return false;
+            });
+        }
+        e.setText(draft);
+        e.setSelection(draft.length());
+        e.setPadding(0, dp(10), 0, dp(6));
+        e.setMinHeight(0);
+        e.setMinimumHeight(0);
+        panel.addView(e, lp(F, W));
+        e.addTextChangedListener(new TextWatcher() {
+            int start, count;
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                start = a;
+                count = c;
+            }
+            public void afterTextChanged(Editable s) {
+                String t = s.toString();
+                updateSuggestions(suggest, t);
+                if (!t.isEmpty() && chatName.isEmpty() && draftChat.isEmpty())
+                    prewarmChat(); // a new chat: boot its engine while the first message is typed
+                if (count == 1 && start < t.length() && t.charAt(start) == '@'
+                        && (start == 0 || Character.isWhitespace(t.charAt(start - 1))))
+                    e.post(() -> selectFile());
+            }
+        });
+        LinearLayout bar = row();
+        View add = ag("plus", NAV, 19);
+        press(add, 0, 20, 0, () -> menu(null, new String[] {"Attach file", "Mention a project file",
+                Prefs.fast() ? "Switch to Planning mode" : "Switch to Fast mode"}, i -> {
+            if (i == 0)
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                               .setType("*/*")
+                                               .addCategory(Intent.CATEGORY_OPENABLE),
+                        ATTACH);
+            else if (i == 1)
+                selectFile();
+            else {
+                Prefs.put(Prefs.MODE, Prefs.fast() ? "planning" : "fast");
+                refreshChips();
+            }
+        }));
+        add.setContentDescription("Add context");
+        bar.addView(add, lp(30, 36));
+        gap(bar, 4);
+        LinearLayout model = row();
+        pad(model, 6, 0);
+        model.addView(logo(14), lp(16, 16)); // OpenCode round O, same as the Co chip
+        gap(model, 6);
+        TextView name = label(modelName(), ts(14.5f), TEXT);
+        oneLine(name);
+        // shrinks (ellipsizes) when the bar is tight, never grows: the buttons on the right always stay whole
+        model.addView(name, new LinearLayout.LayoutParams(W, W, 1));
+        String lvl = effortLabel(currentEffort());
+        if (!lvl.isEmpty()) {
+            gap(model, 4);
+            TextView level = label(lvl, ts(14.5f), muted());
+            oneLine(level);
+            model.addView(level);
+        }
+        gap(model, 4);
+        model.addView(ag("chevron", muted(), 15), lp(16, 28));
+        press(model, 0, 14, 0, this::modelSheet);
+        model.setContentDescription("Select model, current: " + modelName() + " " + lvl);
+        FrameLayout modelBox = new FrameLayout(this);
+        model.setGravity(Gravity.CENTER_VERTICAL);
+        modelBox.addView(model, new FrameLayout.LayoutParams(W, dp(34), Gravity.CENTER_VERTICAL | Gravity.START));
+        bar.addView(modelBox, weight(0, 34));
+        VoiceCall vc = VoiceCall.active;
+        if (vc != null && vc.dictate) {
+            bar.addView(vc.dictationControls(), lp(W, 36));
+        } else {
+            if (Prefs.bool(Prefs.VOICE, true)) {
+                View mic = ag("mic", NAV, 18);
+                press(mic, 0, 18, 0, this::speak);
+                mic.setContentDescription("Voice input");
+                bar.addView(mic, lp(34, 36));
+            }
+            if (Prefs.bool(Prefs.CALL, true)) {
+                View call = icon("call", NAV, 18);
+                press(call, 0, 18, 0, () -> VoiceCall.start(this));
+                call.setContentDescription("Voice call");
+                bar.addView(call, lp(34, 36));
+            }
+        }
+        gap(bar, 8);
+        boolean live = running && (home || key(project.root.getName(), chatName).equals(runKey));
+        View send = live ? ag("stopSquare", 0xff111114, 13) : ag("arrowUp", 0xff111114, 17);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(0xffffffff);
+        send.setBackground(circle);
+        send.setContentDescription(live ? "Stop" : "Send message");
+        send.setOnClickListener(v -> {
+            if (live && composer.getText().toString().trim().isEmpty()) {
+                engine.cancel();
+                setThinking("Stopping…");
+            } else
+                submit();
+        });
+        sendButton = send;
+        bar.addView(send, lp(32, 32));
+        panel.addView(bar, margin(F, 36, 0, 4, 0, 0));
+        if (vc != null && !vc.dictate) { // the message box becomes the call bar
+            e.setVisibility(View.GONE);
+            bar.setVisibility(View.GONE);
+            suggest.setVisibility(View.GONE);
+            panel.addView(vc.callBar(), lp(F, W));
+        }
+        return outer;
+    }
+    static String effortLabel(String e) {
+        if (e == null || e.isEmpty())
+            return "";
+        switch (e) {
+            case "xhigh":
+                return "Extra";
+            case "minimal":
+                return "Minimal";
+            case "none":
+                return "Off";
+            default:
+                return Character.toUpperCase(e.charAt(0)) + e.substring(1);
+        }
+    }
+    static final String[] EFFORT_ORDER = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    List<String> efforts(Catalog.Model m) {
+        List<String> out = new ArrayList<>();
+        if (m == null)
+            return out;
+        for (String e : EFFORT_ORDER)
+            if (m.efforts.contains(e))
+                out.add(e);
+        for (String e : m.efforts)
+            if (!out.contains(e))
+                out.add(e);
+        return out;
+    }
+    String defaultEffort(Catalog.Model m) {
+        List<String> e = efforts(m);
+        if (e.isEmpty())
+            return "";
+        if (e.contains("medium"))
+            return "medium";
+        if (e.contains("high"))
+            return "high";
+        return e.get(e.size() / 2);
+    }
+    String currentEffort() {
+        Catalog.Model m = engine == null ? null : engine.catalog.lookup.get(settings.id());
+        List<String> e = efforts(m);
+        if (e.isEmpty())
+            return "";
+        if (!e.contains(settings.effort))
+            settings.effort = defaultEffort(m);
+        return settings.effort;
+    }
+    void selectModel(Catalog.Model m, String effort) {
+        if (m == null)
+            return;
+        settings.effort = effort == null ? "" : effort;
+        prefs.edit().putString("effort/" + m.full, settings.effort).apply();
+        useModel(m.provider.id, m.id, m.provider.id.equals("studio") ? customUrl : "",
+                m.free() ? "" : sessionKeys.getOrDefault(m.provider.id, ""));
+    }
+    /**
+     * Model picker as a touch sheet: every usable model with its thinking level; tapping a model
+     * that has several levels opens its level row (Low / Medium / High / Extra / Max), like the desktop submenu.
+     */
+    /**
+     * Runs {@code then} on the UI thread as soon as the model list exists: instantly from the cached list, otherwise
+     * when the engine has listed them. Never a "still loading" message (owner, 2026-12-30 19:31).
+     */
+    private volatile boolean waitingModels;
+    void whenModels(Runnable then) {
+        if (engine != null && !engine.catalog.all.isEmpty()) {
+            then.run();
+            return;
+        }
+        if (waitingModels)
+            return;
+        waitingModels = true;
+        Thread t = new Thread(() -> {
+            try {
+                if (engine != null)
+                    engine.quickCatalog();
+                for (int i = 0; i < 600 && (engine == null || engine.catalog.all.isEmpty()); i++)
+                    Thread.sleep(100);
+            } catch (InterruptedException ignored) {
+            } finally {
+                waitingModels = false;
+            }
+            if (engine != null && !engine.catalog.all.isEmpty())
+                runOnUiThread(() -> {
+                    if (!isFinishing())
+                        then.run();
+                });
+        }, "owl-models");
+        t.setDaemon(true);
+        t.start();
+    }
+    void modelSheet() {
+        hideIme();
+        if (engine == null || engine.catalog.all.isEmpty()) {
+            whenModels(this::modelSheet);
+            return;
+        }
+        SheetDialog d = new SheetDialog();
+        LinearLayout box = col();
+        LinearLayout head = row();
+        head.setPadding(dp(20), 0, dp(10), 0);
+        head.addView(caps("Model"), weight(0, 34));
+        box.addView(head, lp(F, 34));
+        LinearLayout list = col();
+        list.setPadding(dp(8), 0, dp(8), dp(4));
+        List<Catalog.Model> models = new ArrayList<>();
+        Catalog.Model current = engine.catalog.lookup.get(settings.id());
+        if (current != null)
+            models.add(current);
+        Set<String> hiddenSet = hiddenModels();
+        for (Catalog.Model m : engine.catalog.all)
+            if (m != current && allowed(m.full) && m.chat() && !m.retired() && !hiddenSet.contains(m.full))
+                models.add(m);
+        for (Catalog.Model m : models) {
+            boolean selected = m == current;
+            LinearLayout item = col();
+            LinearLayout r = row();
+            r.setPadding(dp(12), 0, dp(10), 0);
+            TextView n = label(m.name, ts(13.5f), selected ? TEXT : NAV);
+            oneLine(n);
+            r.addView(n, weight(0, 36));
+            List<String> levels = efforts(m);
+            String lv = selected ? currentEffort()
+                                 : prefs.getString("effort/" + m.full, defaultEffort(m));
+            if (!levels.contains(lv))
+                lv = defaultEffort(m);
+            long limitAt = Limits.resetAt(m.full);
+            if (limitAt > 0) { // this model is at its usage limit: say when it's back instead of "Free"
+                java.text.DateFormat tf = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT);
+                TextView lim = label("Limit · back " + tf.format(new Date(limitAt)), ts(11.5f), RED);
+                r.addView(lim);
+                gap(r, 10);
+            } else if (m.free()) {
+                TextView free = label("Free", ts(11.5f), DIM);
+                r.addView(free);
+                gap(r, 10);
+            }
+            if (!levels.isEmpty()) {
+                r.addView(label(effortLabel(lv), ts(12.5f), MUTED));
+                gap(r, 2);
+                View ch = ag("chevron", MUTED, 16);
+                ch.setRotation(-90);
+                r.addView(ch, lp(18, 28));
+            } else if (selected)
+                r.addView(ag("check", TEXT, 16), lp(20, 28));
+            item.addView(r, lp(F, 38));
+            LinearLayout pills = row();
+            pills.setPadding(dp(10), dp(2), dp(10), dp(10));
+            pills.setVisibility(View.GONE);
+            for (String e : levels) {
+                boolean on = e.equals(lv);
+                TextView pill = label(effortLabel(e), ts(12.5f), on ? TEXT : NAV);
+                pill.setGravity(Gravity.CENTER);
+                pad(pill, 12, 0);
+                pill.setBackground(bg(on ? SEG_ON : 0, 16, on ? 0xff3a3b42 : STRONG_LINE));
+                pill.setOnClickListener(v -> {
+                    d.dismiss();
+                    selectModel(m, e);
+                });
+                pills.addView(pill, margin(W, 28, 0, 0, 8, 0));
+            }
+            item.addView(pills, lp(F, W));
+            item.setBackground(bg(selected ? NAV_SEL : 0, 14, 0));
+            String lvFinal = lv;
+            r.setOnClickListener(v -> {
+                if (levels.size() < 2) {
+                    d.dismiss();
+                    selectModel(m, lvFinal);
+                    return;
+                }
+                boolean open = pills.getVisibility() != View.VISIBLE;
+                for (int i = 0; i < list.getChildCount(); i++) {
+                    View o = list.getChildAt(i);
+                    if (o instanceof LinearLayout && ((LinearLayout) o).getChildCount() > 1)
+                        ((LinearLayout) o).getChildAt(1).setVisibility(View.GONE);
+                }
+                pills.setVisibility(open ? View.VISIBLE : View.GONE);
+                if (open)
+                    enter(pills, 0, -4, 140);
+            });
+            list.addView(item, margin(F, W, 0, 1, 0, 1));
+        }
+        ScrollView sc = scroll(list);
+        int rows = models.size();
+        int max = (int) (screenHeight() * .55f);
+        box.addView(sc, new LinearLayout.LayoutParams(F, Math.min(max, dp(40) * Math.max(1, rows) + dp(8))));
+        View sep = new View(this);
+        sep.setBackgroundColor(LINE);
+        box.addView(sep, new LinearLayout.LayoutParams(F, 1));
+        LinearLayout foot = col();
+        foot.setPadding(dp(8), dp(4), dp(8), dp(12));
+        foot.addView(sheetRow("speed", "View Usage", () -> {
+            d.dismiss();
+            new SettingsScreen(this).show("usage");
+        }), lp(F, 38));
+        foot.addView(sheetRow("tune", "Manage models and providers", () -> {
+            d.dismiss();
+            manageModels();
+        }), lp(F, 38));
+        box.addView(foot, lp(F, W));
+        d.prepare(box, sc, 0xff151518, 0);
+        d.show();
+    }
+    LinearLayout sheetRow(String icon, String text, Runnable fn) {
+        LinearLayout r = row();
+        r.setPadding(dp(12), 0, dp(12), 0);
+        r.addView(ag(icon, NAV, 16), lp(20, 36));
+        gap(r, 12);
+        r.addView(label(text, ts(13.5f), NAV), weight(0, 36));
+        press(r, 0, 12, 0, fn);
+        return r;
+    }
+    String modelName() {
+        Catalog.Model m = engine == null ? null : engine.catalog.lookup.get(settings.id());
+        if (settings.model.equals(Engine.Settings.DEFAULT_MODEL))
+            return "DeepSeek Flash";
+        if (settings.model.equals("big-pickle"))
+            return "Big Pickle";
+        String key = "ag.modelName." + settings.id();
+        if (m != null && m.name != null && !m.name.isEmpty()) {
+            if (!m.name.equals(prefs.getString(key, "")))
+                prefs.edit().putString(key, m.name).apply(); // shown at the next launch before the catalog loads
+            return m.name;
+        }
+        String cached = prefs.getString(key, "");
+        return cached.isEmpty() ? prettyModel(settings.model) : cached;
+    }
+    /** "mimo-v2.6-flash-free" → "Mimo V2.6 Flash Free" while the catalog's real name is not known yet. */
+    static String prettyModel(String id) {
+        StringBuilder b = new StringBuilder();
+        for (String w : id.substring(id.lastIndexOf('/') + 1).split("[-_ ]+")) {
+            if (w.isEmpty())
+                continue;
+            if (b.length() > 0)
+                b.append(' ');
+            b.append(Character.toUpperCase(w.charAt(0))).append(w.substring(1));
+        }
+        return b.length() == 0 ? id : b.toString();
+    }
+    void updateSuggestions(LinearLayout suggest, String t) {
+        suggest.removeAllViews();
+        if (!t.startsWith("/") || t.contains(" ") || t.contains("\n")) {
+            suggest.setVisibility(View.GONE);
+            return;
+        }
+        String[][] cmds = {{"/plan", "Research and write an implementation plan, then pause"},
+                {"/co", "Co mode: co-workers split the task, a verifier checks, live view"},
+                {"/browser", "Use the web to complete the task"},
+                {"/compact", "Start a fresh context, keeping this transcript"}};
+        int shown = 0;
+        for (String[] c : cmds) {
+            if (!c[0].startsWith(t))
+                continue;
+            shown++;
+            LinearLayout r = row();
+            pad(r, 8, 6);
+            r.addView(mono(c[0], 13, TEXT), lp(84, W));
+            TextView d = label(c[1], sp(13), muted());
+            oneLine(d);
+            r.addView(d, weight(0, W));
+            press(r, 0, 10, 0, () -> {
+                composer.setText(c[0] + " ");
+                composer.setSelection(composer.getText().length());
+            });
+            suggest.addView(r, lp(F, 40));
+        }
+        suggest.setVisibility(shown == 0 ? View.GONE : View.VISIBLE);
+    }
+    void presetSheet() {
+        String fromSettings = "From settings (" + Prefs.presetLabel(Prefs.preset()) + ")";
+        String[] opts = {fromSettings, "Request Review", "Auto", "Yolo"};
+        String[] ids = {"", "review", "auto", "yolo"};
+        int sel = 0;
+        for (int i = 1; i < ids.length; i++)
+            if (ids[i].equals(Prefs.norm(policy.override)))
+                sel = i;
+        choose("This Conversation", opts, sel, i -> {
+            policy.override = ids[i];
+            if (!chatName.isEmpty() && messages.length() > 0)
+                saveChat();
+            refreshChips();
+        });
+    }
+    /** Mic button: on-device dictation into the message box (TinyASR, every installed pack, language detected). */
+    void speak() {
+        VoiceCall.start(this, true);
+    }
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null)
+            return;
+        if (request == SPEECH) {
+            ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (words != null && !words.isEmpty() && composer != null) {
+                Editable e = composer.getText();
+                String w = words.get(0);
+                e.append(e.length() > 0 && !Character.isWhitespace(e.charAt(e.length() - 1)) ? " " + w : w);
+                composer.setSelection(e.length());
+                focus(composer);
+            }
+        } else if (request == ATTACH && data.getData() != null) {
+            Uri uri = data.getData();
+            String name = "file";
+            try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (i >= 0 && c.getString(i) != null)
+                        name = c.getString(i).replaceAll("[/\\\\]", "_");
+                }
+            } catch (Exception ignored) {
+            }
+            File dir = new File(getCacheDir(), "uploads/" + System.currentTimeMillis());
+            dir.mkdirs();
+            File dest = new File(dir, name);
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null)
+                    throw new IOException("Unable to read file");
+                new Project.Limit().receive(in, dest);
+                if (composer != null)
+                    draft = composer.getText().toString();
+                uploads.add(dest);
+                render();
+            } catch (Exception e) {
+                alert("Attach file", message(e));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ overview
+    void overview() {
+        hideIme();
+        SheetDialog d = new SheetDialog();
+        LinearLayout c = col();
+        c.setPadding(dp(10), 0, dp(10), dp(12));
+        TextView h = label("Overview", sp(13.5f), muted());
+        pad(h, 12, 6);
+        c.addView(h);
+        boolean kw = Prefs.knowledgeWork();
+        if (!kw) {
+            int[] counts = lineCounts();
+            LinearLayout rv = overviewRow("review", "Review", () -> {
+                d.dismiss();
+                openReview();
+            });
+            if (counts[0] + counts[1] > 0) {
+                rv.addView(label("+" + counts[0], sp(13.5f), GREEN));
+                gap(rv, 6);
+                rv.addView(label("−" + counts[1], sp(13.5f), RED));
+            }
+            c.addView(rv);
+        }
+        c.addView(overviewRow("file", "Files", () -> {
+            d.dismiss();
+            sub(FILES);
+        }));
+        if (!kw)
+            c.addView(overviewRow("terminal", "Terminal", () -> {
+                d.dismiss();
+                sub(TERMINAL);
+            }));
+        LinearLayout pl = overviewRow("grid", "Plugins", () -> {
+            d.dismiss();
+            new PluginsScreen(this).show();
+        });
+        pl.addView(icon("right", muted(), 14), lp(18, 18));
+        c.addView(pl);
+        List<Artifacts.Item> items = artifacts == null ? new ArrayList<Artifacts.Item>() : artifacts.list();
+        if (!items.isEmpty()) {
+            sectionDivider(c);
+            LinearLayout sh = row();
+            pad(sh, 12, 6);
+            sh.addView(label("Artifacts", sp(13.5f), muted()));
+            gap(sh, 8);
+            TextView badge = label("" + items.size(), sp(11.5f), muted());
+            pad(badge, 6, 2);
+            badge.setBackground(bg(CONTROL, 8, 0));
+            sh.addView(badge);
+            c.addView(sh);
+            for (int i = 0; i < Math.min(4, items.size()); i++) {
+                Artifacts.Item it = items.get(i);
+                c.addView(overviewRow("plan".equals(it.kind) ? "doc" : "walkthrough".equals(it.kind) ? "book" : "doc",
+                        it.title == null || it.title.isEmpty() ? it.name : it.title, () -> {
+                            d.dismiss();
+                            artifacts.open(it, this::proceedPlan);
+                        }));
+            }
+            if (items.size() > 4) {
+                TextView all = label("See all", sp(14), LINK);
+                pad(all, 14, 8);
+                all.setOnClickListener(v -> {
+                    d.dismiss();
+                    String[] names = new String[items.size()];
+                    for (int i = 0; i < names.length; i++)
+                        names[i] = items.get(i).title == null || items.get(i).title.isEmpty() ? items.get(i).name
+                                                                                               : items.get(i).title;
+                    menu("Artifacts", names, i -> artifacts.open(items.get(i), this::proceedPlan));
+                });
+                c.addView(all);
+            }
+        }
+        if (!changed.isEmpty() && !kw) {
+            sectionDivider(c);
+            TextView mh = label("Modified Files", sp(13.5f), muted());
+            pad(mh, 12, 6);
+            c.addView(mh);
+            for (int i = 0; i < Math.min(changed.size(), 8); i++) {
+                String path = changed.get(i);
+                boolean added = !new File(project.files, path).isFile(), del = !new File(project.stage, path).isFile();
+                LinearLayout r = overviewRow("file", path, () -> {
+                    d.dismiss();
+                    if (tab == HOME || tab == AGENT)
+                        returnTab = tab;
+                    review = path;
+                    tab = CHANGES;
+                    render();
+                });
+                r.addView(label(added ? "A" : del ? "D" : "M", sp(13), added ? GREEN : del ? RED : YELLOW));
+                c.addView(r);
+            }
+            if (changed.size() > 8) {
+                TextView all = label("See all", sp(14), LINK);
+                pad(all, 14, 8);
+                all.setOnClickListener(v -> {
+                    d.dismiss();
+                    openReview();
+                });
+                c.addView(all);
+            }
+        }
+        ScrollView s = scroll(c);
+        s.setFillViewport(false);
+        d.prepare(s, s, ELEVATED, 0);
+        d.show();
+    }
+    void sectionDivider(LinearLayout c) {
+        View v = new View(this);
+        v.setBackgroundColor(STRONG_LINE);
+        c.addView(v, margin(F, 1, 4, 8, 4, 8));
+    }
+    LinearLayout overviewRow(String kind, String text, Runnable fn) {
+        LinearLayout r = row();
+        pad(r, 12, 0);
+        View ic = ag(kind, NAV, 18);
+        r.addView(ic, lp(22, 44));
+        gap(r, 12);
+        TextView t = label(text, sp(15.5f), TEXT);
+        oneLine(t);
+        r.addView(t, weight(0, 46));
+        press(r, 0, 12, 0, fn);
+        return r;
+    }
+    int[] lineCounts() {
+        int add = 0, del = 0;
+        for (String path : changed) {
+            try {
+                File a = new File(project.files, path), b = new File(project.stage, path);
+                Map<String, Integer> bag = new HashMap<>();
+                if (a.isFile())
+                    for (String l : Project.read(a).split("\n", -1)) bag.put(l, bag.getOrDefault(l, 0) + 1);
+                if (b.isFile())
+                    for (String l : Project.read(b).split("\n", -1)) {
+                        Integer n = bag.get(l);
+                        if (n != null && n > 0)
+                            bag.put(l, n - 1);
+                        else
+                            add++;
+                    }
+                for (int n : bag.values()) del += n;
+            } catch (Exception ignored) {
+            }
+        }
+        return new int[] {add, del};
+    }
+
+    // ------------------------------------------------------------------ chat persistence
+    File chats() {
+        return new File(project.root, "chats");
+    }
+    @Override
+    void projectOpened() {
+        resetChat();
+    }
+    void readChat(String name) {
+        try {
+            JSONObject o = new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(Project.child(chats(), name).toPath()), "UTF-8"));
+            resetChat();
+            messages = o.getJSONArray("messages");
+            session = o.optString("session");
+            ctxTokens = o.optLong("ctx", 0);
+            chatTitle = o.optString("title", "");
+            coSticky = o.optBoolean("co", false);
+            chatPinned = o.optBoolean("pinned");
+            policy.override = o.optString("preset", "");
+            chatName = name;
+            Artifacts made = new Artifacts(this, Artifacts.brain(chats(), chatName));
+            made.onCommentsChanged = this::render;
+            artifacts = made;
+            prefs.edit().putString("chat/" + project.root.getName(), name).apply();
+        } catch (Exception e) {
+            tip("Couldn’t load chat");
+        }
+    }
+    long prompted;
+    void saveChat() {
+        if (messages.length() == 0)
+            return;
+        try {
+            if (chatName.isEmpty())
+                chatName = System.currentTimeMillis() + ".json";
+            File f = Project.child(chats(), chatName);
+            long p = prompted;
+            if (p == 0 && f.isFile())
+                p = meta(f).prompted;
+            JSONObject o = new JSONObject();
+            if (!chatTitle.isEmpty())
+                o.put("title", chatTitle);
+            if (coSticky)
+                o.put("co", true);
+            o.put("pinned", chatPinned).put("prompted", p == 0 ? System.currentTimeMillis() : p)
+                    .put("preset", policy.override).put("session", session).put("ctx", ctxTokens).put("messages", messages);
+            Project.write(f, o.toString());
+            prefs.edit().putString("chat/" + project.root.getName(), chatName).apply();
+        } catch (Exception e) {
+            tip("Couldn’t save chat");
+        }
+    }
+    @Override
+    void onRejected() {
+        session = "";
+        record("note", "Proposal discarded · next message starts a fresh session");
+        saveChat();
+    }
+    void record(String role, String text) {
+        try {
+            messages.put(new JSONObject().put("role", role).put("text", text).put("t", System.currentTimeMillis()));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+    void append(String role, String text) {
+        record(role, text);
+        msgTime = System.currentTimeMillis();
+        msgIndex = messages.length() - 1;
+        if (stream == null || !key(project.root.getName(), chatName).equals(runKey))
+            return;
+        int before = stream.getChildCount();
+        bubble(role, text);
+        if (stream.getChildCount() > before) {
+            int at = lastContentIndex();
+            if (at >= 0)
+                enter(stream.getChildAt(at), 0, 10, 190);
+        }
+        scrollDown();
+    }
+    String redact(String s) {
+        String clean = settings.key.isEmpty() ? s : s.replace(settings.key, "[hidden]");
+        String path = project.stage.getAbsolutePath();
+        String alias = path.replace("/data/user/0/", "/data/data/");
+        return clean.replace(path + "/", "").replace(alias + "/", "").replace(path, ".").replace(alias, ".");
+    }
+
+    // ------------------------------------------------------------------ submit / send
+    void submit() {
+        if (VoiceCall.active != null && VoiceCall.active.dictate)
+            VoiceCall.active.stopQuiet();
+        if (composer == null)
+            return;
+        String text = composer.getText().toString().trim();
+        if (text.isEmpty() && uploads.isEmpty()) {
+            focus(composer);
+            return;
+        }
+        hideIme(); // after sending, the reply gets the whole screen
+        if (tab == HOME) {
+            if (running) {
+                composer.setText("");
+                draft = "";
+                afterRun(() -> {
+                    draft = text;
+                    tab = HOME;
+                    render();
+                    submit();
+                });
+                tip("Starts when the current task finishes");
+                return;
+            }
+            String target = prefs.getString("ag.homeProject", project.root.getName());
+            if (!new File(projects, target).isDirectory())
+                target = SCRATCH;
+            List<File> keep = new ArrayList<>(uploads);
+            List<String> men = new ArrayList<>(mentions);
+            composer.setText("");
+            draft = "";
+            if (!openNew(target))
+                return;
+            uploads.addAll(keep);
+            mentions.addAll(men);
+            submitText(text);
+            return;
+        }
+        if (editing() && running) {
+            // the edit is confirmed: stop the current reply, then rewind and send
+            int idx = editIdx;
+            String key0 = editKey;
+            composer.setText("");
+            draft = "";
+            afterStop(() -> {
+                if (project == null || !key0.equals(key(project.root.getName(), chatName))) return;
+                editIdx = idx;
+                editKey = key0;
+                draft = text;
+                if (composer != null) composer.setText(text);
+                submit();
+            });
+            return;
+        }
+        if (editing() && !running) {
+            int idx = editIdx;
+            editIdx = -1;
+            editSavedDraft = "";
+            messages = before(idx);
+            session = "";
+            ctxTokens = 0;
+            changed.clear();
+            writeChatNow();
+            composer.setText("");
+            draft = "";
+            submitText(text);
+            return;
+        }
+        if (running) {
+            composer.setText("");
+            draft = "";
+            if (steerNow(text))
+                return;
+            if ("now".equals(Prefs.str(Prefs.QUEUE, "steer"))) {
+                queued.add(0, text);
+                engine.cancel();
+                setThinking("Stopping…");
+            } else
+                queued.add(text);
+            render();
+            return;
+        }
+        submitText(text);
+    }
+    /**
+     * Steering (default "Queued messages" mode): while a reply runs in this chat, the message goes straight into the
+     * running OpenCode session as the user's next message (Co mode: to the coordinator) without stopping the run. Its
+     * bubble shows at once. Returns false when it cannot steer; the caller then queues the message as before.
+     */
+    boolean steerNow(String text) {
+        if (!"steer".equals(Prefs.str(Prefs.QUEUE, "steer")) || text.isEmpty() || text.startsWith("/")
+                || !uploads.isEmpty() || project == null || !key(project.root.getName(), chatName).equals(runKey))
+            return false;
+        CoMode co = CoMode.current;
+        if (co != null && co.live && co.chatKey.equals(runKey)) {
+            if (!co.userMessage(text))
+                return false;
+        } else if (!steerable || !engine.steer(text))
+            return false;
+        mentions.clear();
+        append("user", text);
+        saveChat();
+        render();
+        return true;
+    }
+    void submitText(String text) {
+        if (coCommand(text) != null) {
+            startCo(text);
+            return;
+        }
+        // Sticky Co mode: follow-ups in a /co conversation go to the team (other slash commands keep working).
+        if (coSticky && !text.startsWith("/") && editIdx < 0) {
+            startCo("/co " + text);
+            return;
+        }
+        if (text.equals("/compact")) {
+            if (composer != null)
+                composer.setText("");
+            draft = "";
+            compact(false);
+            return;
+        }
+        if (!idle(() -> submitText(text)))
+            return;
+        // Agent edits apply directly; sending again means the previous edits are kept (no
+        // "review first" popup). They stay visible in the conversation's changes card / Review.
+        if (project.pending()) {
+            try {
+                project.accept();
+            } catch (IOException e) {
+                tip("Couldn’t apply earlier changes: " + message(e));
+                return;
+            }
+        }
+        if (!online) {
+            // Engine still starting: send as soon as it is up, without a status row.
+            pendingSubmit = text;
+            if (composer != null)
+                composer.setText("");
+            draft = "";
+            boot();
+            return;
+        }
+        if (text.length() > 24000) {
+            tip("Keep the prompt under 24,000 characters");
+            return;
+        }
+        if (!settings.custom() && !allowed(settings.id())) {
+            tip("Enter a provider key for this session");
+            configure();
+            return;
+        }
+        String endpoint = settings.custom() ? settings.url : providerName();
+        String destination = endpoint + "/" + settings.model;
+        send(text);
+    }
+    void proceedPlan() {
+        if (running) {
+            queued.add(PROCEED);
+            render();
+            return;
+        }
+        if (tab != AGENT) {
+            tab = AGENT;
+            render();
+        }
+        submitText(PROCEED);
+    }
+    void drainQueue() {
+        if (!unsent.isEmpty() && !busy) {
+            unsentNow = unsent.remove(0);
+            submitText(unsentNow);
+            unsentNow = null;
+            return;
+        }
+        if (!queued.isEmpty() && !busy) {
+            String next = queued.remove(0);
+            submitText(next);
+        }
+    }
+    String transcript() {
+        StringBuilder b = new StringBuilder();
+        int from = 0;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "compact".equals(m.optString("role")) && m.optString("text").length() > 80) {
+                b.append("Summary of the earlier conversation:\n").append(m.optString("text")).append("\n\n");
+                from = i + 1;
+                break;
+            }
+        }
+        for (int i = from; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null)
+                continue;
+            String r = m.optString("role");
+            if (r.equals("user") || r.equals("assistant"))
+                b.append(r.equals("user") ? "User: " : "Assistant: ").append(m.optString("text")).append("\n\n");
+        }
+        String s = b.toString();
+        return s.length() > 12000 ? s.substring(s.length() - 12000) : s;
+    }
+    void askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && Prefs.bool(Prefs.NOTIFY, true) && !prefs.getBoolean("ag.askedNotify", false)
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            prefs.edit().putBoolean("ag.askedNotify", true).apply();
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 41);
+        }
+    }
+
+    // Called on the engine worker. Only the current request ID can receive this decision.
+    boolean permission(JSONObject event) {
+        if ("form".equals(event.optString("type")))
+            return form(event);
+        String action = event.optString("action");
+        JSONArray items = event.optJSONArray("resources");
+        if (items == null || items.length() == 0)
+            return false;
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < items.length(); i++) text.append(items.optString(i)).append('\n');
+        String details = text.toString().trim();
+        if (details.isEmpty())
+            return false;
+        File brain = currentBrain;
+        int decision = policy.decide(action, details, brain);
+        if (decision == Policy.ALLOW)
+            return true;
+        if (decision == Policy.DENY)
+            return false;
+        if (sessionAllow.contains(action + "\n" + details))
+            return true;
+        Approval ap = new Approval();
+        ap.action = action;
+        ap.details = details;
+        ap.title = action.equals("shell") || action.equals("bash") ? "Run command?"
+                : action.equals("external_directory")              ? "Allow access outside workspace?"
+                : action.startsWith("web")                         ? "Allow access to this URL?"
+                                                                   : "Allow " + action + "?";
+        return await(ap);
+    }
+    /** Shows the approval/question card in the running chat and blocks the engine thread until it is answered. */
+    boolean await(Approval ap) {
+        String details = ap.details;
+        ap.answer = new java.util.concurrent.CompletableFuture<>();
+        runOnUiThread(() -> {
+            if (isDestroyed() || isFinishing()) {
+                ap.answer.complete(false);
+                return;
+            }
+            approval = ap;
+            setThinking("Waiting for approval…");
+            if (stream != null && tab == AGENT && key(project.root.getName(), chatName).equals(runKey)) {
+                addToStream(approvalCard(ap), margin(F, W, 0, 6, 0, 6));
+                scrollDown();
+            }
+            alertUser("Approval needed", ap.title + "  " + firstLine(details), true);
+        });
+        try {
+            return ap.answer.get(280, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            ap.answer.complete(false);
+            return false;
+        } finally {
+            runOnUiThread(() -> {
+                if (approval == ap)
+                    approval = null;
+                setThinking("Working…");
+            });
+        }
+    }
+    /**
+     * OpenCode form bridged from the CLI. Web search provider forms follow the web policy (Yolo / "Always proceed"
+     * answer them automatically; Deny skips); everything else (the question tool…) becomes an interactive card.
+     * Returns true with event["answer"] set, or false to skip the form (the run continues, no failure).
+     */
+    boolean form(JSONObject event) {
+        JSONArray fields = event.optJSONArray("fields");
+        if (fields == null || fields.length() == 0)
+            return false;
+        JSONObject meta = event.optJSONObject("metadata");
+        String kind = meta == null ? "" : meta.optString("kind", "");
+        try {
+            if (kind.startsWith("websearch")) {
+                int d = policy.decide("websearch", "*", currentBrain);
+                if (d == Policy.DENY)
+                    return false;
+                if (d == Policy.ALLOW) {
+                    JSONObject auto = autoAnswer(fields);
+                    if (auto != null) {
+                        event.put("answer", auto);
+                        return true;
+                    }
+                }
+            }
+            Approval ap = new Approval();
+            ap.action = kind.isEmpty() ? "question" : kind;
+            ap.form = event;
+            ap.title = event.optString("title", "").trim();
+            if (ap.title.isEmpty())
+                ap.title = "Question";
+            StringBuilder d = new StringBuilder();
+            for (int i = 0; i < fields.length(); i++) {
+                JSONObject f = fields.optJSONObject(i);
+                if (f != null)
+                    d.append(f.optString("description", f.optString("title", f.optString("key")))).append('\n');
+            }
+            ap.details = d.toString().trim();
+            if (!await(ap) || ap.result == null)
+                return false;
+            event.put("answer", ap.result);
+            return true;
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+    /** Answer for an allowed web-search form: the "allow" option of each choice (or its first option). */
+    static JSONObject autoAnswer(JSONArray fields) throws JSONException {
+        JSONObject out = new JSONObject();
+        for (int i = 0; i < fields.length(); i++) {
+            JSONObject f = fields.optJSONObject(i);
+            if (f == null)
+                continue;
+            String key = f.optString("key");
+            JSONArray opts = f.optJSONArray("options");
+            if ("boolean".equals(f.optString("type"))) {
+                out.put(key, true);
+            } else if (opts != null && opts.length() > 0) {
+                String pick = null;
+                for (int j = 0; j < opts.length(); j++) {
+                    String v = optionValue(opts.opt(j));
+                    if (pick == null)
+                        pick = v;
+                    if ("allow".equals(v)) {
+                        pick = v;
+                        break;
+                    }
+                }
+                out.put(key, pick);
+            } else if (f.optBoolean("required", false))
+                return null;
+        }
+        return out;
+    }
+    static String optionValue(Object o) {
+        if (o instanceof JSONObject)
+            return ((JSONObject) o).optString("value", ((JSONObject) o).optString("label"));
+        return String.valueOf(o);
+    }
+    static String optionLabel(Object o) {
+        if ("true".equals(o))
+            return "Yes";
+        if ("false".equals(o))
+            return "No";
+        if (o instanceof JSONObject)
+            return ((JSONObject) o).optString("label", ((JSONObject) o).optString("value"));
+        return String.valueOf(o);
+    }
+    /** Interactive card for an OpenCode form: one choice list / text box per field, Skip + Submit. */
+    View formCard(Approval ap) {
+        LinearLayout c = col();
+        c.setBackground(bg(ELEVATED, 16, STRONG_LINE));
+        pad(c, 16, 14);
+        LinearLayout top = row();
+        top.addView(ag("help", TEXT, 18), lp(22, 22));
+        gap(top, 10);
+        top.addView(label(ap.title, ts(15), TEXT), weight(0, W));
+        c.addView(top);
+        JSONArray fields = ap.form.optJSONArray("fields");
+        List<Runnable> collect = new ArrayList<>();
+        JSONObject answer = new JSONObject();
+        int visible = 0;
+        for (int i = 0; fields != null && i < fields.length(); i++) {
+            JSONObject f = fields.optJSONObject(i);
+            if (f != null && !f.optBoolean("hidden", false))
+                visible++;
+        }
+        final boolean single = visible == 1;
+        Runnable[] submit = new Runnable[1];
+        for (int i = 0; fields != null && i < fields.length(); i++) {
+            JSONObject f = fields.optJSONObject(i);
+            if (f == null || f.optBoolean("hidden", false))
+                continue;
+            String key = f.optString("key");
+            String desc = f.optString("description", f.optString("title", ""));
+            gap(c, 10);
+            if (!desc.isEmpty()) {
+                TextView dv = label(desc, ts(14), NAV);
+                dv.setLineSpacing(dp(2), 1);
+                c.addView(dv);
+                gap(c, 8);
+            }
+            String type = f.optString("type", "string");
+            JSONArray opts = f.optJSONArray("options");
+            if ("boolean".equals(type))
+                opts = new JSONArray().put("true").put("false");
+            boolean multi = type.contains("array") || type.contains("multi") || f.optBoolean("multiple", false);
+            if (opts != null && opts.length() > 0) {
+                List<TextView> rows = new ArrayList<>();
+                Set<String> picked = new LinkedHashSet<>();
+                JSONArray o = opts;
+                for (int j = 0; j < o.length(); j++) {
+                    String value = optionValue(o.opt(j)), text = optionLabel(o.opt(j));
+                    TextView r = label(text, ts(14), TEXT);
+                    pad(r, 14, 10);
+                    r.setBackground(bg(CONTROL, 12, LINE));
+                    rows.add(r);
+                    r.setOnClickListener(v -> {
+                        if (multi) {
+                            if (!picked.remove(value))
+                                picked.add(value);
+                        } else {
+                            picked.clear();
+                            picked.add(value);
+                        }
+                        for (int k = 0; k < rows.size(); k++) {
+                            boolean on = picked.contains(optionValue(o.opt(k)));
+                            rows.get(k).setBackground(bg(on ? SEL_BG : CONTROL, 12, on ? ACCENT : LINE));
+                        }
+                        if (single && !multi && submit[0] != null)
+                            submit[0].run();
+                    });
+                    c.addView(r, margin(F, W, 0, 0, 0, 6));
+                }
+                collect.add(() -> {
+                    try {
+                        if (picked.isEmpty())
+                            return;
+                        if ("boolean".equals(type))
+                            answer.put(key, "true".equals(picked.iterator().next()));
+                        else if (multi)
+                            answer.put(key, new JSONArray(picked));
+                        else
+                            answer.put(key, picked.iterator().next());
+                    } catch (JSONException ignored) {
+                    }
+                });
+            }
+            if (opts == null || opts.length() == 0 || f.optBoolean("custom", false)) {
+                EditText in = input(opts != null && opts.length() > 0 ? "Or type your own answer" : "Your answer");
+                c.addView(in, lp(F, W));
+                collect.add(() -> {
+                    String t = in.getText().toString().trim();
+                    if (!t.isEmpty())
+                        try {
+                            answer.put(key, t);
+                        } catch (JSONException ignored) {
+                        }
+                });
+            }
+        }
+        gap(c, 12);
+        LinearLayout actions = row();
+        spacer(actions);
+        actions.addView(chip("Skip", () -> ap.answer.complete(false)));
+        gap(actions, 8);
+        submit[0] = () -> {
+            for (Runnable r : collect) r.run();
+            for (int i = 0; fields != null && i < fields.length(); i++) {
+                JSONObject f = fields.optJSONObject(i);
+                if (f != null && f.optBoolean("required", false) && !f.optBoolean("hidden", false)
+                        && !answer.has(f.optString("key"))) {
+                    tip("Answer “" + firstLine(f.optString("description", f.optString("key"))) + "”");
+                    return;
+                }
+            }
+            StringBuilder sum = new StringBuilder();
+            for (Iterator<String> it = answer.keys(); it.hasNext();) {
+                Object v = answer.opt(it.next());
+                sum.append(sum.length() > 0 ? ", " : "").append(String.valueOf(v));
+            }
+            ap.summary = sum.toString();
+            ap.result = answer;
+            ap.answer.complete(true);
+        };
+        TextView send = primary("Submit", () -> submit[0].run());
+        send.setFilterTouchesWhenObscured(true);
+        actions.addView(send);
+        c.addView(actions, lp(F, W));
+        ap.answer.whenComplete((v, e) -> runOnUiThread(() -> {
+            c.removeAllViews();
+            boolean ok = Boolean.TRUE.equals(v) && ap.result != null;
+            LinearLayout done = row();
+            done.addView(icon(ok ? "check" : "close", ok ? GREEN : MUTED, 15), lp(18, 18));
+            gap(done, 8);
+            TextView t = label(ap.title + " · " + (ok ? ap.summary : "Skipped"), ts(12.5f), muted());
+            oneLine(t);
+            done.addView(t, weight(0, W));
+            c.addView(done);
+            c.setBackground(null);
+            c.setPadding(dp(6), dp(2), dp(6), dp(2));
+        }));
+        return c;
+    }
+    static String firstLine(String s) {
+        int n = s.indexOf('\n');
+        String f = n < 0 ? s : s.substring(0, n);
+        return f.length() > 120 ? f.substring(0, 120) + "…" : f;
+    }
+    View approvalCard(Approval ap) {
+        if (ap.form != null)
+            return formCard(ap);
+        LinearLayout c = col();
+        c.setBackground(bg(ELEVATED, 16, STRONG_LINE));
+        pad(c, 16, 14);
+        LinearLayout top = row();
+        top.addView(ap.action.equals("shell") || ap.action.equals("bash") ? icon("terminal", TEXT, 18) : ag("lock", TEXT, 18),
+                lp(22, 22));
+        gap(top, 10);
+        top.addView(label(ap.title, sp(16), TEXT), weight(0, W));
+        c.addView(top);
+        gap(c, 4);
+        c.addView(label(projectLabel() + "  ·  " + ap.action, sp(13), muted()));
+        gap(c, 10);
+        TextView code = mono(redact(ap.details), 13, CODE_FG);
+        code.setTextSize(sp(13));
+        code.setTextIsSelectable(true);
+        pad(code, 12, 10);
+        code.setBackground(bg(CODE_BG, 10, LINE));
+        c.addView(code, lp(F, W));
+        gap(c, 12);
+        LinearLayout actions = row();
+        spacer(actions);
+        TextView deny = chip("Deny", () -> ap.answer.complete(false));
+        actions.addView(deny);
+        gap(actions, 8);
+        TextView always = chip("Always allow", () -> {
+            alwaysAllow(ap.action, ap.details);
+            ap.answer.complete(true);
+        });
+        actions.addView(always);
+        gap(actions, 8);
+        TextView allow = primary("Allow", () -> ap.answer.complete(true));
+        allow.setFilterTouchesWhenObscured(true);
+        actions.addView(allow);
+        c.addView(actions, lp(F, W));
+        ap.answer.whenComplete((v, e) -> runOnUiThread(() -> {
+            c.removeAllViews();
+            boolean ok = Boolean.TRUE.equals(v);
+            LinearLayout done = row();
+            done.addView(icon(ok ? "check" : "close", ok ? GREEN : RED, 15), lp(18, 18));
+            gap(done, 8);
+            TextView t = mono((ok ? "Allowed  " : "Denied  ") + firstLine(redact(ap.details)), 12, muted());
+            oneLine(t);
+            done.addView(t, weight(0, W));
+            c.addView(done);
+            c.setBackground(null);
+            c.setPadding(dp(6), dp(2), dp(6), dp(2));
+        }));
+        return c;
+    }
+    void alwaysAllow(String action, String details) {
+        sessionAllow.add(action + "\n" + details);
+        String kind = action.equals("shell") || action.equals("bash") ? "command"
+                : action.startsWith("web")                            ? "url"
+                : action.equals("read")                               ? "read"
+                : action.equals("edit") || action.equals("external_directory") ? "write"
+                                                                      : "mcp";
+        try {
+            JSONArray rules = new JSONArray(Prefs.str(Prefs.RULES, "[]"));
+            for (String line : details.split("\n")) {
+                String v = line.trim();
+                if (v.isEmpty())
+                    continue;
+                rules.put(new JSONObject().put("kind", kind).put("effect", "allow").put("value", v));
+            }
+            Prefs.put(Prefs.RULES, rules.toString());
+        } catch (JSONException ignored) {
+        }
+    }
+
+    // ------------------------------------------------------------------ notifications
+    void alertUser(String title, String text, boolean approvalNeeded) {
+        if (Prefs.bool(Prefs.SOUND, false))
+            try {
+                Ringtone r = RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
+                if (r != null) {
+                    r.setVolume(Math.max(0, Math.min(100, Prefs.num(Prefs.VOLUME, 100))) / 100f);
+                    r.play();
+                }
+            } catch (Exception ignored) {
+            }
+        if (resumed || !Prefs.bool(Prefs.NOTIFY, true))
+            return;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            return;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm.getNotificationChannel("agent") == null)
+                nm.createNotificationChannel(
+                        new NotificationChannel("agent", "Agent", NotificationManager.IMPORTANCE_HIGH));
+            PendingIntent pi = PocketService.openIntent(this, lastRunProject, lastRunChat);
+            Notification n = new Notification.Builder(this, "agent")
+                                     .setSmallIcon(PocketService.smallIcon(this))
+                                     .setColor(ACCENT)
+                                     .setContentTitle(title)
+                                     .setContentText(text)
+                                     .setStyle(new Notification.BigTextStyle().bigText(text))
+                                     .setContentIntent(pi)
+                                     .setAutoCancel(true)
+                                     .build();
+            nm.notify(approvalNeeded ? 2 : 1, n);
+        } catch (Exception ignored) {
+        }
+    }
+
+    File currentBrain;
+
+    void send(String text) {
+        if (!idle(() -> send(text)))
+            return;
+        hideIme();
+        boolean planFlag = false;
+        String body = text;
+        if (body.startsWith("/plan")) {
+            planFlag = true;
+            body = body.substring(5).trim();
+            if (body.isEmpty())
+                body = "Research the project and write an implementation plan for the next step.";
+        } else if (body.startsWith("/browser")) {
+            body = "Use the webfetch / websearch tools to browse the web as needed for this task.\n\n"
+                    + body.substring(8).trim();
+        }
+        if (chatName.isEmpty())
+        {
+            chatName = draftChat.isEmpty() ? System.currentTimeMillis() + ".json" : draftChat; // the name its engine was warmed for
+            draftChat = "";
+        }
+        File brain = Artifacts.brain(chats(), chatName);
+        brain.mkdirs();
+        currentBrain = brain;
+        if (artifacts == null || !brain.equals(artifacts.brain)) {
+            Artifacts made = new Artifacts(this, brain);
+            made.onCommentsChanged = this::render;
+            artifacts = made;
+        }
+        final Artifacts art = artifacts;
+        StringBuilder prompt = new StringBuilder();
+        if (session.isEmpty() && messages.length() > 0) {
+            String t = transcript();
+            if (!t.isEmpty())
+                prompt.append("Context from earlier in this conversation:\n").append(t).append("\n---\n\n");
+        }
+        prompt.append(body);
+        for (String m : mentions)
+            if (text.contains("@" + m))
+                prompt.append("\n\nUse the project file @").append(m).append(" for context.");
+        List<File[]> copies = new ArrayList<>();
+        StringBuilder shown = new StringBuilder(text);
+        for (File f : uploads) {
+            File dest = new File(brain, "uploads/" + f.getName());
+            copies.add(new File[] {f, dest});
+            prompt.append("\n\nAttached file: ").append(dest.getAbsolutePath());
+            shown.append(shown.length() == 0 ? "" : "\n").append("📎 ").append(f.getName());
+        }
+        if (!art.comments.isEmpty()) {
+            prompt.append("\n\nComments on artifacts:");
+            for (String cmt : art.comments) prompt.append("\n- ").append(cmt);
+            art.comments.clear();
+        }
+        mentions.clear();
+        uploads.clear();
+        draft = attachment = "";
+        composer = null;
+        if (resuming) {
+            record("note", resumeNote != null ? resumeNote : "↻ Resumed after restart");
+            resumeNote = null;
+        }
+        else if (text.equals(unsentNow))
+            unsentNow = null; // a steered message the last turn could not take: its bubble is already there
+        else
+            record("user", shown.toString());
+        // the message the "before this turn" version of the files belongs to (for Restore)
+        final JSONObject snapFor = resuming ? null : messages.optJSONObject(messages.length() - 1);
+        final Project snapProject = project;
+        final String snapChat = chatName, snapLabel = firstLine(text);
+        prompted = System.currentTimeMillis();
+        saveChat();
+        prompted = 0;
+        final Map<String, Long> before = new HashMap<>();
+        for (Artifacts.Item it : art.list()) before.put(it.name, it.updated);
+        final Set<String> shownArtifacts = new HashSet<>();
+        String previous = session;
+        boolean readOnly = planFlag;
+        String finalPrompt = prompt.toString();
+        String runProject = project.root.getName(), runChat = chatName;
+        runKey = key(runProject, runChat);
+        markRun("chat", runProject, runChat, "", text, planFlag);
+        running = true;
+        liveProgress = "";
+        thinkingText = readOnly ? "Planning…" : "Thinking…";
+        if (Prefs.bool(Prefs.PREVENT_SLEEP, false))
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        String brainPath = brain.getAbsolutePath();
+        String brainAlias = brainPath.replace("/data/user/0/", "/data/data/");
+        String[] result = {""};
+        List<String> changes = new ArrayList<>();
+        boolean[] answered = {false};
+        boolean[] sawCompaction = {false};
+        boolean[] firstFresh = {previous.isEmpty()};
+        render();
+        lastRunProject = runProject;
+        lastRunChat = runChat;
+        PocketService.start(this, "Responding…", titleFrom(text), runProject, runChat);
+        // like OpenCode: name an untitled conversation right away, in parallel with the reply
+        if (chatTitle.isEmpty() && !text.trim().startsWith("/"))
+            titleWith(runProject, runChat, text, "");
+        List<String> missed = new ArrayList<>();
+        steerable = true;
+        job(readOnly ? "Planning…" : "Working…", true,
+                ()
+                        -> {
+                    try {
+                        for (File[] cp : copies) {
+                            cp[1].getParentFile().mkdirs();
+                            java.nio.file.Files.copy(cp[0].toPath(), cp[1].toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        }
+                        project.prepare();
+                        String[] seenSession = {previous};
+                        java.util.function.Consumer<String> sink = line -> {
+                            try {
+                                JSONObject event = new JSONObject(line);
+                                String type = event.optString("type"), id = event.optString("sessionID");
+                                if (!id.isEmpty())
+                                    seenSession[0] = id;
+                                JSONObject part = event.optJSONObject("part");
+                                if (!id.isEmpty())
+                                    runOnUiThread(() -> {
+                                        if (!id.equals(session))
+                                            runSession(id);
+                                        session = id;
+                                    });
+                                if ("step_finish".equals(type)) {
+                                    policy.usage(event);
+                                    long used = contextOf(event);
+                                    if (used > 0 && firstFresh[0]) {
+                                        // learn what a fresh session costs before any conversation (instructions + tools)
+                                        firstFresh[0] = false;
+                                        long base = used - estTokens(finalPrompt) - 400;
+                                        if (base > 800 && base < 60000) Prefs.put("ctx.base", (int) base);
+                                    }
+                                    if (used > 0)
+                                        runOnUiThread(() -> {
+                                            ctxTokens = used;
+                                            if (ctxView != null)
+                                                ctxView.refresh();
+                                        });
+                                }
+                                if (type.contains("compact") || part != null && part.optString("type").contains("compact")) {
+                                    sawCompaction[0] = true;
+                                    runOnUiThread(() -> setThinking("Compacting conversation…"));
+                                }
+                                if ("reasoning".equals(type) && part != null) {
+                                    String thought = redact(part.optString("text")).trim();
+                                    JSONObject tm = part.optJSONObject("time");
+                                    long secs = tm == null ? 0 : Math.max(0, (tm.optLong("end") - tm.optLong("start")) / 1000);
+                                    if (!thought.isEmpty())
+                                        runOnUiThread(() -> append("thought", secs + "\n" + thought));
+                                } else if ("text".equals(type) && part != null) {
+                                    String answer = redact(part.optString("text")).trim();
+                                    if (!answer.isEmpty()) {
+                                        answered[0] = true;
+                                        runOnUiThread(() -> {
+                                            append("assistant", answer);
+                                            if (VoiceCall.active != null)
+                                                VoiceCall.active.onText(answer);
+                                        });
+                                    }
+                                } else if ("tool_use".equals(type) && part != null) {
+                                    JSONObject state = part.optJSONObject("state");
+                                    String path = "", error = "", rawPath = "";
+                                    if (state != null) {
+                                        JSONObject input = state.optJSONObject("input");
+                                        if (input != null) {
+                                            rawPath = input.optString("filePath", input.optString("path", ""));
+                                            path = input.optString("command",
+                                                    input.optString("path",
+                                                            input.optString("filePath",
+                                                                    input.optString("pattern", input.optString("url", "")))));
+                                        }
+                                        error = state.optString("error");
+                                        String tool = part.optString("tool");
+                                        if ("shell".equals(tool) || "bash".equals(tool)) {
+                                            String output = state.optString("output", "").trim();
+                                            if (output.length() > 1800)
+                                                output = output.substring(0, 1800) + "…";
+                                            if (!output.isEmpty())
+                                                path += "\n" + output;
+                                        }
+                                    }
+                                    String tool = part.optString("tool");
+                                    String desc = redact(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
+                                    String brainFile = rawPath.startsWith(brainPath + "/")
+                                            ? rawPath.substring(brainPath.length() + 1)
+                                            : rawPath.startsWith(brainAlias + "/") ? rawPath.substring(brainAlias.length() + 1) : "";
+                                    runOnUiThread(() -> {
+                                        append("tool", desc);
+                                        liveProgress = progressLine(tool, desc);
+                                        setThinking("Working…");
+                                        if (!brainFile.isEmpty() && artifacts != null
+                                                && key(project.root.getName(), chatName).equals(key(runProject, runChat))) {
+                                            Artifacts.Item it = artifacts.find(brainFile);
+                                            if (it != null && shownArtifacts.add(it.name))
+                                                append("artifact", it.name);
+                                        }
+                                    });
+                                } else if ("error".equals(type) || "retry".equals(type)) {
+                                    JSONObject err = event.optJSONObject("error");
+                                    long after = err == null ? 0 : err.optLong("retryAfterMs", 0);
+                                    if (after > 0) // the gateway's reset time for this model
+                                        Limits.remember(settings.id(), System.currentTimeMillis() + after);
+                                    String msg =
+                                            redact(err == null ? event.optString("error", "Request failed")
+                                                               : err.optString("message", err.toString()));
+                                    if (type.equals("retry"))
+                                        runOnUiThread(() -> setThinking("Retrying · " + msg));
+                                    else
+                                        result[0] = msg;
+                                }
+                            } catch (JSONException ignored) {
+                            }
+                        };
+                        // version history: the files as they were before this turn
+                        String snapId = new History(snapProject).snapshot("Before: " + snapLabel, snapChat);
+                        if (snapFor != null && !snapId.isEmpty() && "user".equals(snapFor.optString("role")))
+                            try { snapFor.put("snap", snapId); } catch (JSONException ignored) {}
+                        // Usage limit / rate limit: wait and try again (30 s, 1 min, 2 min), continuing the session.
+                        String askPrompt = finalPrompt, askSession = previous;
+                        for (int attempt = 0;; attempt++) {
+                            try {
+                                engine.ask(project, settings, askPrompt, askSession, readOnly, policy, brain,
+                                        this::permission, sink);
+                            } catch (java.io.IOException io) {
+                                if (engine.isCancelled() || !CoMode.quota(message(io)) || attempt >= Engine.RETRY_WAITS.length)
+                                    throw io;
+                                if (result[0].isEmpty())
+                                    result[0] = redact(message(io));
+                            }
+                            if (attempt >= Engine.RETRY_WAITS.length || engine.isCancelled() || !CoMode.quota(result[0]))
+                                break;
+                            {
+                                // the limit resets on the provider's clock: when that is far away, short retries can't help
+                                long at = Limits.resetAt(settings.id());
+                                if (at == 0 && Limits.free(settings.provider, settings.model))
+                                    at = Limits.probe(settings.provider, settings.model);
+                                if (at - System.currentTimeMillis() > 150_000)
+                                    break;
+                            }
+                            int n = attempt + 1;
+                            for (int left = Engine.RETRY_WAITS[attempt]; left > 0 && !engine.isCancelled(); left--) {
+                                int l = left;
+                                runOnUiThread(() -> {
+                                    String line = "Usage limit · retry " + n + "/" + Engine.RETRY_WAITS.length + " in " + l + "s";
+                                    setThinking(line);
+                                    PocketService.update(this, "Waiting on the usage limit", line);
+                                });
+                                Thread.sleep(1000);
+                            }
+                            if (engine.isCancelled())
+                                throw new java.io.IOException("Stopped");
+                            result[0] = "";
+                            runOnUiThread(() -> setThinking("Retrying…"));
+                            if (seenSession[0] != null && !seenSession[0].isEmpty()) {
+                                askSession = seenSession[0];
+                                askPrompt = "Your last turn stopped on the model's usage limit. Continue from where you "
+                                        + "stopped and finish what was asked.";
+                            }
+                        }
+                        missed.addAll(engine.takeUnsteered());
+                        if (!answered[0] && result[0].isEmpty())
+                            result[0] = "No reply. Check the provider and model settings.";
+                        if (readOnly)
+                            project.discard();
+                        else
+                            changes.addAll(project.finish());
+                    } catch (Exception e) {
+                        missed.addAll(engine.takeUnsteered());
+                        boolean userStop = engine.isCancelled();
+                        if (userStop)
+                            result[0] = STOPPED;
+                        else if (result[0].isEmpty())
+                            result[0] = redact(message(e));
+                        try {
+                            if (userStop)
+                                changes.addAll(project.finish()); // a stop keeps the work done so far
+                            else if (readOnly)
+                                project.discard();
+                            else // an error keeps it too: the user reviews it under Changes (or Continue goes on)
+                                changes.addAll(project.finish());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                },
+                () -> {
+                    steerable = false;
+                    if (project.root.getName().equals(runProject) && chatName.equals(runChat))
+                        unsent.addAll(missed);
+                    if (sawCompaction[0] && project.root.getName().equals(runProject) && chatName.equals(runChat))
+                        record("compact", "OpenCode compacted this session automatically to stay within the model's "
+                                + "context window.");
+                    finishRun(result[0], changes, before, shownArtifacts, runProject, runChat);
+                });
+    }
+    String progressLine(String tool, String desc) {
+        String first = firstLine(desc);
+        int sp = first.indexOf("  ");
+        String what = sp < 0 ? first : first.substring(sp + 2);
+        if (tool.equals("read"))
+            return "Reading " + what;
+        if (tool.equals("edit") || tool.equals("write"))
+            return "Editing " + what;
+        if (tool.equals("shell") || tool.equals("bash"))
+            return "Running " + what;
+        if (tool.startsWith("web"))
+            return "Browsing " + what;
+        return "Working · " + what;
+    }
+    static final String STOPPED = "\u0000stopped";
+    void finishRun(String problemText, List<String> changes, Map<String, Long> before, Set<String> shownArtifacts,
+            String runProject, String runChat) {
+        running = false;
+        clearRun();
+        if (VoiceCall.active != null)
+            getWindow().getDecorView().post(() -> {
+                if (VoiceCall.active != null)
+                    VoiceCall.active.onReply(problemText != null && !problemText.isEmpty() && !STOPPED.equals(problemText)
+                            ? problemText : lastReply());
+            });
+        if (!afterRunQueue.isEmpty()) {
+            List<Runnable> next = new ArrayList<>(afterRunQueue);
+            afterRunQueue.clear();
+            getWindow().getDecorView().post(() -> { for (Runnable r : next) r.run(); });
+        }
+        PocketService.stop(this);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
+        if (same) {
+            changed = changes;
+            if (artifacts != null)
+                for (Artifacts.Item it : artifacts.list()) {
+                    Long old = before.get(it.name);
+                    if ((old == null || it.updated > old) && !shownArtifacts.contains(it.name))
+                        record("artifact", it.name);
+                }
+            if (STOPPED.equals(problemText)) {
+                if (queued.isEmpty())
+                    record("note", "Stopped. You can continue this conversation.");
+            } else if (!problemText.isEmpty()) {
+                String problem = problemText.length() > 1200 ? problemText.substring(0, 1200) + "…" : problemText;
+                if (problem.toLowerCase(Locale.ROOT).contains("session interrupted"))
+                    record("note", "Turn stopped. You can continue this conversation.");
+                else {
+                    record("error", problem);
+                    if (!CoMode.quota(problem)) // after a usage limit the session stays, so Continue resumes it
+                        session = "";
+                }
+            }
+            saveChat();
+        }
+        String k = key(runProject, runChat);
+        boolean viewing = resumed && tab == AGENT && same;
+        if (!viewing) {
+            unread().add(k);
+            saveUnread();
+        }
+        runKey = "";
+        if (problemText.isEmpty())
+            autoTitle(runProject, runChat);
+        Meta m = meta(new File(new File(new File(projects, runProject), "chats"), runChat));
+        alertUser(problemText.isEmpty() ? "Agent finished" : "Agent stopped", m.title, false);
+        if (tab == HOME || tab == AGENT)
+            render();
+        if ((!queued.isEmpty() || !unsent.isEmpty()) && same)
+            root.post(this::drainQueue);
+        else if (same && problemText.isEmpty() && ctxTokens > contextLimit() * 0.85 && pendingRun == null)
+            root.post(() -> compact(true));
+        else
+            root.post(this::drainPending);
+    }
+
+    String providerName() {
+        if (settings.custom())
+            return "OpenAI compatible";
+        return engine.catalog.provider(settings.provider).name;
+    }
+    final Map<String, String> sessionKeys = new HashMap<>();
+    final Map<String, Set<String>> enabled = new HashMap<>();
+    String customModel = "", customUrl = "";
+    boolean allowed(String id) {
+        Catalog.Model m = engine.catalog.lookup.get(id);
+        return m != null && m.chat() && !m.retired()
+                && (m.available || enabled.getOrDefault(m.provider.id, Collections.emptySet()).contains(id));
+    }
+    void selectDefault() {
+        for (Catalog.Model m : engine.catalog.all)
+            if (m.free()) {
+                useModel(m.provider.id, m.id, "", "");
+                return;
+            }
+    }
+    void enable(String provider, String secret, String preferred) {
+        enable(provider, secret, preferred, null, null);
+    }
+    /** Loads a provider's models on a side thread. done runs before the result shows; failed gets the error text. */
+    void enable(String provider, String secret, String preferred, Runnable done,
+            java.util.function.Consumer<String> failed) {
+        ArrayList<String> ids = new ArrayList<>();
+        if (done == null)
+            {}
+        side.execute(() -> {
+            String err = null;
+            try {
+                ids.addAll(engine.discover(provider, secret));
+            } catch (Exception e) {
+                err = message(e);
+            }
+            String error = err;
+            runOnUiThread(() -> {
+                if (isDestroyed())
+                    return;
+                if (error != null) {
+                    if (failed != null) failed.accept(error);
+                    else alert("Load models", error);
+                    return;
+                }
+                if (done != null)
+                    done.run();
+                enabledDone(provider, secret, preferred, ids);
+            });
+        });
+    }
+    void enabledDone(String provider, String secret, String preferred, ArrayList<String> ids) {
+        {
+            sessionKeys.put(provider, secret);
+            enabled.put(provider, new HashSet<>(ids));
+            for (String path : ids)
+                if (!engine.catalog.lookup.containsKey(path)) {
+                    Catalog.Model m = engine.catalog.add(provider, path.substring(provider.length() + 1));
+                    m.query = path.toLowerCase(Locale.ROOT);
+                }
+            if (!preferred.isEmpty() && allowed(provider + "/" + preferred))
+                useModel(provider, preferred, "", secret);
+            else {
+                {}
+                modelSheet();
+            }
+        }
+    }
+    static final int[] AVATAR = {0xff8ab4f8, 0xff81c995, 0xfffdd663, 0xfff28b82, 0xffc58af9, 0xff78d9ec, 0xfffcad70, 0xffff8bcb};
+    /** Round letter badge for a provider, colour picked from its id. */
+    View providerBadge(String id, String name, int side) {
+        TextView v = strong(name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(Locale.ROOT), side * .42f, 0xff0d0d10);
+        v.setGravity(Gravity.CENTER);
+        v.setIncludeFontPadding(false);
+        int col = AVATAR[Math.abs(id.hashCode()) % AVATAR.length];
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(col);
+        v.setBackground(g);
+        return v;
+    }
+    int modelCount(String provider) {
+        int n = 0;
+        for (Catalog.Model m : engine.catalog.all)
+            if (m.provider.id.equals(provider) && allowed(m.full))
+                n++;
+        return n;
+    }
+    /** Connect provider: searchable sheet with Connected, Popular and A to Z sections. */
+    void providers() {
+        hideIme();
+        List<String> ids = new ArrayList<>();
+        for (Catalog.Provider p : engine.catalog.providers.values())
+            if (!p.key.isEmpty() && !p.id.equals("studio"))
+                ids.add(p.id);
+        Collections.sort(ids, (x, y) -> engine.catalog.provider(x).name.compareToIgnoreCase(engine.catalog.provider(y).name));
+        List<String> popular = new ArrayList<>();
+        for (String id : Arrays.asList("opencode", "openrouter", "anthropic", "openai", "google", "deepseek", "groq",
+                     "mistral", "xai", "opencode-go"))
+            if (ids.contains(id))
+                popular.add(id);
+        SheetDialog d = new SheetDialog();
+        LinearLayout c = col();
+        c.setPadding(dp(14), 0, dp(14), 0);
+        LinearLayout head = row();
+        head.setPadding(dp(6), 0, 0, 0);
+        head.addView(title("Connect provider"), weight(0, 44));
+        head.addView(iconButton("close", "Close", d::dismiss), lp(42, 44));
+        c.addView(head);
+        gap(c, 6);
+        EditText search = input("Search " + ids.size() + " providers");
+        search.setBackground(bg(0xff0f0f12, 22, LINE));
+        search.setTextSize(14);
+        pad(search, 16, 9);
+        c.addView(search, lp(F, 42));
+        gap(c, 8);
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        list.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        list.setVerticalScrollBarEnabled(false);
+        list.setClipToPadding(false);
+        list.setPadding(0, 0, 0, dp(12));
+        c.addView(list, weight(F, 0));
+        ArrayList<String> rows = new ArrayList<>(); // "#Header", "@custom" or a provider id
+        BaseAdapter adapter = new BaseAdapter() {
+            public int getCount() { return rows.size(); }
+            public Object getItem(int i) { return rows.get(i); }
+            public long getItemId(int i) { return i; }
+            public int getViewTypeCount() { return 2; }
+            public int getItemViewType(int i) { return rows.get(i).startsWith("#") ? 0 : 1; }
+            public boolean isEnabled(int i) { return !rows.get(i).startsWith("#"); }
+            public View getView(int i, View recycled, ViewGroup parent) {
+                String r = rows.get(i);
+                if (r.startsWith("#")) {
+                    TextView h = caps(r.substring(1));
+                    h.setPadding(dp(10), dp(i == 0 ? 6 : 16), 0, dp(6));
+                    return h;
+                }
+                boolean custom = r.equals("@custom");
+                String id = custom ? "studio" : r;
+                String name = custom ? "Custom endpoint" : engine.catalog.provider(id).name;
+                boolean on = sessionKeys.containsKey(id);
+                LinearLayout h = row();
+                h.setPadding(dp(10), 0, dp(10), 0);
+                if (custom) {
+                    FrameLayout fb = new FrameLayout(MainActivity.this);
+                    GradientDrawable g = new GradientDrawable();
+                    g.setShape(GradientDrawable.OVAL);
+                    g.setColor(0xff1c1c20);
+                    fb.setBackground(g);
+                    View ic = ag("terminal", TEXT, 16);
+                    fb.addView(ic, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+                    h.addView(fb, lp(30, 30));
+                } else
+                    h.addView(providerBadge(id, name, 30), lp(30, 30));
+                gap(h, 12);
+                LinearLayout t = col();
+                TextView n = label(name, ts(14), TEXT);
+                oneLine(n);
+                t.addView(n);
+                TextView sub = label(custom ? "Any OpenAI-compatible server or local model"
+                        : on ? modelCount(id) + " models ready" : id, ts(11.5f), on ? GREEN : DIM);
+                oneLine(sub);
+                t.addView(sub);
+                h.addView(t, weight(0, W));
+                gap(h, 8);
+                if (on) {
+                    TextView ok = strong("Connected", ts(11), GREEN);
+                    pad(ok, 8, 3);
+                    ok.setBackground(bg(0xff17271f, 10, 0));
+                    h.addView(ok);
+                } else {
+                    View ch = ag("right", DIM, 18);
+                    h.addView(ch, lp(18, 18));
+                }
+                press(h, 0, 14, 0, () -> {
+                    d.dismiss();
+                    if (custom)
+                        configure("studio", customModel);
+                    else
+                        configure(id, "");
+                });
+                h.setMinimumHeight(dp(54));
+                return h;
+            }
+        };
+        list.setAdapter(adapter);
+        Runnable update = () -> {
+            String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            rows.clear();
+            if (q.isEmpty()) {
+                List<String> conn = new ArrayList<>();
+                for (String id : ids)
+                    if (sessionKeys.containsKey(id))
+                        conn.add(id);
+                if (sessionKeys.containsKey("studio"))
+                    conn.add(0, "@custom");
+                if (!conn.isEmpty()) {
+                    rows.add("#Connected");
+                    rows.addAll(conn);
+                }
+                rows.add("#Popular");
+                for (String id : popular)
+                    if (!sessionKeys.containsKey(id))
+                        rows.add(id);
+                if (!sessionKeys.containsKey("studio"))
+                    rows.add("@custom");
+                rows.add("#All providers");
+                for (String id : ids)
+                    if (!popular.contains(id) && !sessionKeys.containsKey(id))
+                        rows.add(id);
+            } else {
+                for (String id : ids)
+                    if (id.contains(q) || engine.catalog.provider(id).name.toLowerCase(Locale.ROOT).contains(q))
+                        rows.add(id);
+                if ("custom endpoint openai compatible local".contains(q))
+                    rows.add("@custom");
+                if (rows.isEmpty())
+                    rows.add("#No provider matches \u201c" + q + "\u201d");
+            }
+            adapter.notifyDataSetChanged();
+            list.setSelection(0);
+        };
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence x, int p, int n, int a) {}
+            public void onTextChanged(CharSequence x, int p, int b, int n) {}
+            public void afterTextChanged(Editable x) { update.run(); }
+        });
+        update.run();
+        d.prepare(c, list, PANEL, (int) (screenHeight() * .8f));
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        d.show();
+    }
+    Set<String> hiddenModels() {
+        return new HashSet<>(prefs.getStringSet("hiddenModels", new HashSet<String>()));
+    }
+    /** Manage: providers you use, and which models appear in the quick model menu. */
+    void manageModels() {
+        hideIme();
+        SheetDialog d = new SheetDialog();
+        LinearLayout c = col();
+        c.setPadding(dp(14), 0, dp(14), 0);
+        LinearLayout head = row();
+        head.setPadding(dp(6), 0, 0, 0);
+        head.addView(title("Manage models"), weight(0, 44));
+        head.addView(iconButton("refresh", "Refresh model catalog", () -> {
+            d.dismiss();
+            sideJob("Refreshing OpenCode models", engine::refresh, () -> {
+                addCustom();
+                {}
+                manageModels();
+            });
+        }), lp(42, 44));
+        head.addView(iconButton("close", "Close", d::dismiss), lp(42, 44));
+        c.addView(head);
+        LinearLayout body = col();
+        ScrollView sc = scroll(body);
+        c.addView(sc, weight(F, 0));
+        // Providers
+        TextView ph = caps("Providers");
+        ph.setPadding(dp(10), dp(6), 0, dp(6));
+        body.addView(ph);
+        LinearLayout pc = col();
+        pc.setBackground(bg(0xff0f0f12, 16, LINE));
+        List<String> used = new ArrayList<>();
+        used.add("opencode");
+        for (String k : sessionKeys.keySet())
+            if (!used.contains(k))
+                used.add(k);
+        for (String id : used) {
+            boolean custom = id.equals("studio");
+            String name = custom ? "Custom endpoint" : engine.catalog.provider(id).name;
+            LinearLayout r = row();
+            r.setPadding(dp(12), 0, dp(10), 0);
+            r.addView(providerBadge(id, name, 28), lp(28, 28));
+            gap(r, 12);
+            LinearLayout t = col();
+            t.addView(label(name, ts(14), TEXT));
+            int n = modelCount(id);
+            t.addView(label(id.equals("opencode") && !sessionKeys.containsKey(id) ? n + " free models, no key needed"
+                    : n + " models", ts(11.5f), MUTED));
+            r.addView(t, weight(0, W));
+            if (!id.equals("opencode") || sessionKeys.containsKey(id))
+                r.addView(label("Edit", ts(12.5f), NAV));
+            r.setMinimumHeight(dp(52));
+            press(r, 0, 16, 0, () -> {
+                d.dismiss();
+                configure(id, custom ? customModel : "");
+            });
+            pc.addView(r);
+            View dv = new View(this);
+            dv.setBackgroundColor(LINE);
+            pc.addView(dv, margin(F, 1, 52, 0, 0, 0));
+        }
+        LinearLayout add = row();
+        add.setPadding(dp(12), 0, dp(10), 0);
+        FrameLayout plus = new FrameLayout(this);
+        plus.setBackground(bg(0xff1c1c20, 14, 0));
+        plus.addView(ag("add", TEXT, 16), new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        add.addView(plus, lp(28, 28));
+        gap(add, 12);
+        add.addView(label("Connect a provider", ts(14), ACCENT), weight(0, W));
+        add.setMinimumHeight(dp(50));
+        press(add, 0, 16, 0, () -> {
+            d.dismiss();
+            providers();
+        });
+        pc.addView(add);
+        body.addView(pc, lp(F, W));
+        // Models shown in the menu
+        TextView mh = caps("Show in model menu");
+        mh.setPadding(dp(10), dp(20), 0, dp(4));
+        body.addView(mh);
+        TextView hint = label("Turn off models you never use so the menu stays short.", ts(12), DIM);
+        hint.setPadding(dp(10), 0, dp(10), dp(8));
+        body.addView(hint);
+        EditText search = input("Search models");
+        search.setBackground(bg(0xff0f0f12, 22, LINE));
+        search.setTextSize(14);
+        pad(search, 16, 9);
+        body.addView(search, lp(F, 42));
+        gap(body, 8);
+        LinearLayout mc = col();
+        mc.setBackground(bg(0xff0f0f12, 16, LINE));
+        body.addView(mc, margin(F, W, 0, 0, 0, 16));
+        Set<String> hidden = hiddenModels();
+        Runnable fill = () -> {
+            mc.removeAllViews();
+            String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            String lastProv = null;
+            int shown = 0;
+            for (Catalog.Model m : engine.catalog.all) {
+                if (!allowed(m.full) || (!q.isEmpty() && !m.query.contains(q)))
+                    continue;
+                if (!m.provider.id.equals(lastProv)) {
+                    lastProv = m.provider.id;
+                    TextView g = label(m.provider.name, ts(11.5f), MUTED);
+                    g.setPadding(dp(14), dp(shown == 0 ? 10 : 14), 0, dp(2));
+                    mc.addView(g);
+                }
+                LinearLayout r = row();
+                r.setPadding(dp(14), 0, dp(12), 0);
+                LinearLayout t = col();
+                TextView n = label(m.name, ts(13.5f), TEXT);
+                oneLine(n);
+                t.addView(n);
+                if (m.free()) {
+                    TextView fr = label("Free", ts(11), GREEN);
+                    t.addView(fr);
+                }
+                r.addView(t, weight(0, W));
+                boolean cur = m.full.equals(settings.id());
+                View tg = toggle(cur || !hidden.contains(m.full), on -> {
+                    if (on) hidden.remove(m.full); else hidden.add(m.full);
+                    prefs.edit().putStringSet("hiddenModels", new HashSet<>(hidden)).apply();
+                });
+                if (cur) tg.setAlpha(.45f);
+                tg.setEnabled(!cur);
+                r.addView(tg);
+                r.setMinimumHeight(dp(46));
+                mc.addView(r);
+                shown++;
+                if (shown >= 400)
+                    break;
+            }
+            if (shown == 0) {
+                TextView e = label("No models match", ts(13), DIM);
+                e.setPadding(dp(14), dp(14), 0, dp(14));
+                mc.addView(e);
+            }
+        };
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence x, int p, int n, int a) {}
+            public void onTextChanged(CharSequence x, int p, int b, int n) {}
+            public void afterTextChanged(Editable x) { fill.run(); }
+        });
+        fill.run();
+        d.prepare(c, sc, PANEL, (int) (screenHeight() * .85f));
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        d.show();
+    }
+
+    void modelPicker() {
+        hideIme();
+        SheetDialog d = new SheetDialog();
+        LinearLayout c = col();
+        c.setPadding(dp(14), 0, dp(14), dp(10));
+        LinearLayout head = row();
+        head.addView(title("Models"), weight(0, 44));
+        head.addView(iconButton("history", "Refresh OpenCode catalog", () -> {
+            d.dismiss();
+            sideJob("Refreshing OpenCode models", engine::refresh, () -> {
+                addCustom();
+                {}
+                modelPicker();
+            });
+        }), lp(42, 44));
+        head.addView(iconButton("settings", "Configure provider", () -> {
+            d.dismiss();
+            providers();
+        }), lp(42, 44));
+        head.addView(iconButton("close", "Close", d::dismiss), lp(42, 44));
+        c.addView(head);
+        gap(c, 9);
+        EditText search = input("Search models or providers");
+        search.setBackground(bg(BG, 12, LINE));
+        c.addView(search, lp(F, 47));
+        gap(c, 12);
+        LinearLayout filters = row();
+        c.addView(filters, lp(F, 35));
+        gap(c, 10);
+        TextView summary = label("", 12, MUTED);
+        c.addView(summary, margin(F, 23, 4, 0, 0, 5));
+        line(c);
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        list.setFastScrollEnabled(true);
+        list.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        c.addView(list, weight(F, 0));
+        ArrayList<Catalog.Model> visible = new ArrayList<>();
+        int[] filter = {0};
+        String[] names = {"Available", "Free", "Connected"};
+        BaseAdapter adapter = new BaseAdapter() {
+            public int getCount() {
+                return visible.size();
+            }
+            public Object getItem(int i) {
+                return visible.get(i);
+            }
+            public long getItemId(int i) {
+                return i;
+            }
+            public View getView(int i, View recycled, ViewGroup parent) {
+                Catalog.Model m = visible.get(i);
+                boolean selected = m.full.equals(settings.id());
+                LinearLayout h = row();
+                pad(h, 8, 7);
+                LinearLayout info = col();
+                TextView name = strong((selected ? "✓  " : "") + m.name, 14.5f,
+                        selected              ? ACCENT
+                                : m.retired() ? DIM
+                                              : TEXT);
+                oneLine(name);
+                info.addView(name, lp(F, 23));
+                TextView id = label(m.full, 12, MUTED);
+                oneLine(id);
+                info.addView(id, lp(F, 20));
+                h.addView(info, weight(0, W));
+                gap(h, 5);
+                TextView badge = strong(m.available ? m.badge() : "Connected", 11,
+                        m.free()                           ? GREEN
+                                : m.chat() && !m.retired() ? ACCENT
+                                                           : MUTED);
+                pad(badge, 7, 5);
+                badge.setBackground(bg(m.free() ? 0xff20362e : LIGHT, 8, 0));
+                h.addView(badge);
+                press(h, selected ? 0xff21362f : 0, 12, 0, () -> {
+                    if (m.retired() || !m.chat()) {
+                        alert(m.name,
+                                m.full + "\n\n"
+                                        + (m.retired() ? "OpenCode marks this model as retired."
+                                                       : "This " + m.kind
+                                                                + (" model cannot be used in coding "
+                                                                        + "chats.")));
+                        return;
+                    }
+                    d.dismiss();
+                    useModel(m.provider.id, m.id, m.provider.id.equals("studio") ? customUrl : "",
+                            m.free() ? "" : sessionKeys.getOrDefault(m.provider.id, ""));
+                });
+                return h;
+            }
+        };
+        list.setAdapter(adapter);
+        Runnable update = () -> {
+            String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            String[] words = query.split("\\s+");
+            visible.clear();
+        outer:
+            for (Catalog.Model m : engine.catalog.all) {
+                if (!allowed(m.full))
+                    continue;
+                if (filter[0] == 1 && !m.free())
+                    continue;
+                if (filter[0] == 2 && m.free())
+                    continue;
+                for (String word : words)
+                    if (!m.query.contains(word))
+                        continue outer;
+                visible.add(m);
+            }
+            for (int i = 0; i < filters.getChildCount(); i++) {
+                TextView chip = (TextView) filters.getChildAt(i);
+                chip.setTextColor(i == filter[0] ? BG : MUTED);
+                chip.setBackground(bg(i == filter[0] ? ACCENT : LIGHT, 10, 0));
+            }
+            summary.setText(visible.isEmpty()
+                            ? "No matching models"
+                            : String.format(Locale.US, "%,d %s  ·  available", visible.size(),
+                                      visible.size() == 1 ? "model" : "models"));
+            adapter.notifyDataSetChanged();
+            list.setSelection(0);
+        };
+        for (int i = 0; i < names.length; i++) {
+            int index = i;
+            TextView t = strong(names[i], 12, MUTED);
+            t.setGravity(Gravity.CENTER);
+            t.setOnClickListener(v -> {
+                filter[0] = index;
+                update.run();
+            });
+            LinearLayout.LayoutParams p = weight(0, F);
+            p.weight = i == 1 ? 1.55f : 1f;
+            p.leftMargin = i == 0 ? 0 : dp(6);
+            filters.addView(t, p);
+        }
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int p, int c, int a) {}
+            public void onTextChanged(CharSequence s, int p, int b, int c) {}
+            public void afterTextChanged(Editable s) {
+                update.run();
+            }
+        });
+        update.run();
+        d.prepare(c, list, PANEL, (int) (screenHeight() * .83f));
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        d.show();
+    }
+    void useModel(String provider, String id, String url, String key) {
+        if (!(provider + "/" + id).equals(settings.id()))
+            settings.effort = prefs.getString("effort/" + provider + "/" + id, "");
+        settings.provider = provider;
+        settings.model = id;
+        settings.url = url;
+        settings.key = key;
+        prefs.edit().putString("providerID", provider).putString("model", id).putString("url", url).apply();
+        if (tab == AGENT || tab == HOME)
+            render();
+        String lv = effortLabel(currentEffort());
+        {}
+        if (Onboarding.showing != null)
+            Onboarding.showing.refresh();
+    }
+    void addCustom() {
+        if (customModel.isEmpty())
+            return;
+        String path = "studio/" + customModel;
+        enabled.put("studio", Collections.singleton(path));
+        if (!engine.catalog.lookup.containsKey(path)) {
+            Catalog.Model m = engine.catalog.add("studio", customModel);
+            m.query = path.toLowerCase(Locale.ROOT);
+        }
+    }
+    void configure() {
+        configure(settings.provider, settings.model);
+    }
+    void configure(String provider, String id) {
+        boolean custom = provider.equals("studio");
+        Catalog.Provider p = engine.catalog.provider(provider);
+        boolean same = settings.provider.equals(provider);
+        LinearLayout c = col();
+        Dialog d = sheet(custom ? "OpenAI compatible" : p.name, c);
+        EditText model = input("Model ID"), url = input("Base URL ending in /v1"), key = input("API key");
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        key.setText(sessionKeys.getOrDefault(provider, ""));
+        model.setText(id);
+        url.setText(custom ? customUrl : "");
+        if (custom)
+            c.addView(model, lp(F, 49));
+        gap(c, 10);
+        if (custom)
+            c.addView(url, margin(F, 49, 0, 0, 0, 10));
+        c.addView(key, lp(F, 49));
+        gap(c, 12);
+        String note = custom ? "Leave the key blank for a local server."
+                : p.key.isEmpty()
+                ? "This provider needs separate setup. It may require sign-in or a specific endpoint."
+                : "Provider credential · " + p.key;
+        c.addView(label(note + "\nKeys stay in memory for this app session.", 13, MUTED));
+        gap(c, 16);
+        if (sessionKeys.containsKey(provider))
+            c.addView(button("Disconnect", false, () -> {
+                sessionKeys.remove(provider);
+                enabled.remove(provider);
+                if (custom) {
+                    customModel = "";
+                    customUrl = "";
+                }
+                if (settings.provider.equals(provider))
+                    selectDefault();
+                d.dismiss();
+                modelSheet();
+            }));
+        TextView[] loadBtn = {null};
+        TextView lb = button(custom ? "Use model" : "Load models", true, () -> {
+            String name = model.getText().toString().trim(), base = url.getText().toString().trim(),
+                   secret = key.getText().toString().trim();
+            if (!custom) {
+                if (secret.isEmpty()) {
+                    tip("Enter your provider key");
+                    return;
+                }
+                if (loadBtn[0] != null) {
+                    loadBtn[0].setText("Loading models\u2026");
+                    loadBtn[0].setEnabled(false);
+                    loadBtn[0].setAlpha(.6f);
+                }
+                enable(provider, secret, id, d::dismiss, err -> {
+                    if (loadBtn[0] != null) {
+                        loadBtn[0].setText("Load models");
+                        loadBtn[0].setEnabled(true);
+                        loadBtn[0].setAlpha(1f);
+                    }
+                    alert("Couldn\u2019t load models", err);
+                });
+                return;
+            }
+            if (name.isEmpty() || name.contains(" ") || name.startsWith("-") || name.contains("\n")) {
+                tip("Enter the model ID");
+                return;
+            }
+            if (custom)
+                try {
+                    URI u = new URI(base);
+                    if (u.getHost() == null || u.getUserInfo() != null || u.getQuery() != null
+                            || !("https".equals(u.getScheme())
+                                    || ("http".equals(u.getScheme())
+                                            && ("127.0.0.1".equals(u.getHost())
+                                                    || "localhost".equals(u.getHost())))))
+                        throw new Exception();
+                } catch (Exception e) {
+                    tip("Enter an HTTPS endpoint or a local http://127.0.0.1 address");
+                    return;
+                }
+            d.dismiss();
+            sessionKeys.put(provider, secret);
+            customUrl = base;
+            customModel = name;
+            addCustom();
+            useModel(provider, name, base, secret);
+        });
+        loadBtn[0] = lb;
+        c.addView(lb, lp(F, 48));
+        gap(c, 7);
+        c.addView(item("search", "Available models", ACCENT, () -> {
+            d.dismiss();
+            modelSheet();
+        }));
+        if (!custom)
+            c.addView(item("add", "Custom endpoint", ACCENT, () -> {
+                d.dismiss();
+                configure("studio", "");
+            }));
+        d.show();
+    }
+
+    // ------------------------------------------------------------------ menus & icons (shell-local)
+    /** Plain action list sheet (no radios), rounded popup. */
+    void menu(String title, String[] options, java.util.function.IntConsumer picked) {
+        SheetDialog d = new SheetDialog();
+        LinearLayout box = col();
+        box.setPadding(0, 0, 0, dp(8));
+        if (title != null) {
+            TextView t = label(title, ts(13), muted());
+            oneLine(t);
+            pad(t, 20, 10);
+            box.addView(t);
+        }
+        for (int i = 0; i < options.length; i++) {
+            int index = i;
+            boolean danger = options[i].equals("Delete");
+            TextView r = label(options[i], ts(14.5f), danger ? RED : TEXT);
+            pad(r, 20, 12);
+            r.setOnClickListener(v -> {
+                d.dismiss();
+                picked.accept(index);
+            });
+            box.addView(r, lp(F, W));
+        }
+        ScrollView sc = scroll(box);
+        d.prepare(sc, sc, 0xff1d1e22, 0);
+        d.show();
+    }
+
+    /** Outline icons Ui.icon has no symbol for; falls back to Ui.icon. */
+    View ag(String kind, int color, int side) {
+        if (!kind.equals("sparkle") && !kind.equals("stopSquare") && Ui.SYMBOLS.containsKey(kind)) {
+            View v = sym(Ui.SYMBOLS.get(kind), color, side); // the app's Lucide icon set first
+            if (v != null)
+                return v;
+        }
+        switch (kind) {
+            case "file":
+            case "terminal":
+            case "check":
+            case "close":
+            case "right":
+            case "code":
+            case "copy":
+                return icon(kind, color, side);
+            default:
+                break;
+        }
+        return new View(this) {
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            void trace(Canvas c, float... xy) {
+                Path path = new Path();
+                path.moveTo(xy[0], xy[1]);
+                for (int i = 2; i < xy.length; i += 2) path.lineTo(xy[i], xy[i + 1]);
+                c.drawPath(path, p);
+            }
+            @Override
+            protected void onDraw(Canvas c) {
+                float s = dp(side) / 24f;
+                c.translate(getWidth() / 2f - s * 12, getHeight() / 2f - s * 12);
+                c.scale(s, s);
+                p.setStyle(Paint.Style.STROKE);
+                p.setColor(color);
+                p.setStrokeWidth(1.6f);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setStrokeJoin(Paint.Join.ROUND);
+                switch (kind) {
+                    case "search":
+                        c.drawCircle(10, 10, 6.5f, p);
+                        trace(c, 15, 15, 20.5f, 20.5f);
+                        break;
+                    case "gear": {
+                        Path g = new Path();
+                        for (int i = 0; i < 32; i++) {
+                            double a = Math.PI * 2 * i / 32 - Math.PI / 32;
+                            float r = (i / 2) % 2 == 0 ? 10.2f : 8f;
+                            float x = 12 + (float) Math.cos(a) * r, y = 12 + (float) Math.sin(a) * r;
+                            if (i == 0)
+                                g.moveTo(x, y);
+                            else
+                                g.lineTo(x, y);
+                        }
+                        g.close();
+                        c.drawPath(g, p);
+                        c.drawCircle(12, 12, 3.2f, p);
+                        break;
+                    }
+                    case "clock":
+                        c.drawCircle(12, 12, 9, p);
+                        trace(c, 12, 7, 12, 12, 15.5f, 14);
+                        break;
+                    case "grid":
+                        c.drawRect(4, 4, 10, 10, p);
+                        c.drawRect(14, 4, 20, 10, p);
+                        c.drawRect(4, 14, 10, 20, p);
+                        trace(c, 17, 13.5f, 17, 20.5f);
+                        trace(c, 13.5f, 17, 20.5f, 17);
+                        break;
+                    case "folderOutline":
+                        trace(c, 3, 18.5f, 3, 6, 4, 5, 9, 5, 11, 7, 20, 7, 21, 8, 21, 18.5f, 20, 19.5f, 4, 19.5f, 3, 18.5f);
+                        break;
+                    case "folderOpen":
+                        trace(c, 3, 18.5f, 3, 6, 4, 5, 9, 5, 11, 7, 18, 7, 19, 8, 19, 10);
+                        trace(c, 3, 18.5f, 6, 10.5f, 21.5f, 10.5f, 18.5f, 19.5f, 4, 19.5f, 3, 18.5f);
+                        break;
+                    case "folderPlus":
+                        trace(c, 12, 19.5f, 4, 19.5f, 3, 18.5f, 3, 6, 4, 5, 9, 5, 11, 7, 20, 7, 21, 8, 21, 12);
+                        trace(c, 18, 14.5f, 18, 21.5f);
+                        trace(c, 14.5f, 18, 21.5f, 18);
+                        break;
+                    case "filter":
+                        trace(c, 3, 7, 21, 7);
+                        trace(c, 6, 12, 18, 12);
+                        trace(c, 9.5f, 17, 14.5f, 17);
+                        break;
+                    case "plus":
+                        trace(c, 5, 12, 19, 12);
+                        trace(c, 12, 5, 12, 19);
+                        break;
+                    case "chevron":
+                        trace(c, 6, 9, 12, 15, 18, 9);
+                        break;
+                    case "pin":
+                        trace(c, 9, 3, 15, 3);
+                        trace(c, 10, 3, 10, 9, 7, 13, 17, 13, 14, 9, 14, 3);
+                        trace(c, 12, 13, 12, 21);
+                        break;
+                    case "dots":
+                        p.setStyle(Paint.Style.FILL);
+                        c.drawCircle(12, 5.5f, 1.6f, p);
+                        c.drawCircle(12, 12, 1.6f, p);
+                        c.drawCircle(12, 18.5f, 1.6f, p);
+                        break;
+                    case "overview":
+                        c.drawRoundRect(4, 3, 20, 21, 2.5f, 2.5f, p);
+                        trace(c, 8, 8, 16, 8);
+                        trace(c, 8, 12, 16, 12);
+                        trace(c, 8, 16, 13, 16);
+                        break;
+                    case "review":
+                        c.drawRoundRect(5, 3, 19, 21, 2, 2, p);
+                        trace(c, 12, 7, 12, 13);
+                        trace(c, 9, 10, 15, 10);
+                        trace(c, 9, 17, 15, 17);
+                        break;
+                    case "doc":
+                        trace(c, 6, 3, 14, 3, 19, 8, 19, 21, 6, 21, 6, 3);
+                        trace(c, 14, 3, 14, 8, 19, 8);
+                        trace(c, 9, 13, 16, 13);
+                        trace(c, 9, 17, 14, 17);
+                        break;
+                    case "book":
+                        trace(c, 12, 6, 12, 20);
+                        trace(c, 12, 6, 9, 4.5f, 3, 4.5f, 3, 18.5f, 9, 18.5f, 12, 20, 15, 18.5f, 21, 18.5f, 21, 4.5f, 15, 4.5f, 12, 6);
+                        break;
+                    case "lock":
+                        c.drawRoundRect(5, 10.5f, 19, 21, 2.5f, 2.5f, p);
+                        Path arc = new Path();
+                        arc.moveTo(8, 10.5f);
+                        arc.lineTo(8, 7.5f);
+                        arc.cubicTo(8, 2.5f, 16, 2.5f, 16, 7.5f);
+                        arc.lineTo(16, 10.5f);
+                        c.drawPath(arc, p);
+                        break;
+                    case "mic":
+                        c.drawRoundRect(9, 3, 15, 14.5f, 3, 3, p);
+                        Path cup = new Path();
+                        cup.moveTo(5.5f, 11);
+                        cup.cubicTo(5.5f, 19.5f, 18.5f, 19.5f, 18.5f, 11);
+                        c.drawPath(cup, p);
+                        trace(c, 12, 17.5f, 12, 21);
+                        break;
+                    case "globe":
+                        c.drawCircle(12, 12, 9, p);
+                        c.drawOval(8, 3, 16, 21, p);
+                        trace(c, 3, 12, 21, 12);
+                        break;
+                    case "thumbUp":
+                        c.drawRoundRect(3, 10, 7, 20, 1, 1, p);
+                        trace(c, 7, 10.5f, 11, 3.5f, 13, 4.5f, 12.5f, 9, 19, 9, 20.5f, 10.5f, 19, 18.5f, 17.5f, 20, 7, 20);
+                        break;
+                    case "thumbDown":
+                        c.drawRoundRect(3, 4, 7, 14, 1, 1, p);
+                        trace(c, 7, 13.5f, 11, 20.5f, 13, 19.5f, 12.5f, 15, 19, 15, 20.5f, 13.5f, 19, 5.5f, 17.5f, 4, 7, 4);
+                        break;
+                    case "arrowUp":
+                        p.setStrokeWidth(2.4f);
+                        trace(c, 12, 19, 12, 5);
+                        trace(c, 6, 11, 12, 5, 18, 11);
+                        break;
+                    case "stopSquare":
+                        p.setStyle(Paint.Style.FILL);
+                        c.drawRoundRect(7, 7, 17, 17, 2, 2, p);
+                        break;
+                    case "sparkle": {
+                        p.setStyle(Paint.Style.FILL);
+                        p.setColor(0xffffffff);
+                        p.setShader(new LinearGradient(3, 3, 21, 21,
+                                new int[] {0xff4285f4, 0xff9b72cb, 0xffd96570, 0xfff4b400}, null, Shader.TileMode.CLAMP));
+                        Path sp = new Path();
+                        sp.moveTo(12, 2);
+                        sp.quadTo(13, 11, 22, 12);
+                        sp.quadTo(13, 13, 12, 22);
+                        sp.quadTo(11, 13, 2, 12);
+                        sp.quadTo(11, 11, 12, 2);
+                        c.drawPath(sp, p);
+                        p.setShader(null);
+                        break;
+                    }
+                }
+            }
+        };
+    }
+}

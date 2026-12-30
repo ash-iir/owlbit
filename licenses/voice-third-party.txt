@@ -1,0 +1,3 @@
+ONNX Runtime 1.32.0 (Microsoft) - MIT License - https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+Supertonic 3 model (Supertone Inc.) - OpenRAIL-M, downloaded on demand from https://huggingface.co/Supertone/supertonic-3 - not bundled
+TinyASR (Telegram) - Apache-2.0 - https://github.com/dkaraush/tinyasr

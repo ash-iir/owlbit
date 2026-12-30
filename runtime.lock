@@ -1,0 +1,5 @@
+# Prebuilt Android ARM64 runtime used by build.sh (made with tools/pack.py on a phone).
+# OpenCode 2.6.6 (patched), Bun 1.5.0, ripgrep 16.0.0, ICU 79.1, libc++ 30, PCRE2 10.50, ONNX Runtime 1.32.0, owlasr.
+RUNTIME_REVISION=f7c72130fa53896d
+RUNTIME_URL=https://github.com/ash-iir/owlbit/releases/download/runtime-f7c72130fa53896d/native.zip
+RUNTIME_SHA256=63e257da9030067563fddf3b795ea97a814f1518a6afc676bc3ee681e90806c9
