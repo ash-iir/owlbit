@@ -694,6 +694,13 @@ final class SettingsScreen {
                     }
                 })));
         a.divider(g);
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            g.addView(a.settingRow("Alarms & reminders",
+                    "Lets automations start exactly on time. Without it Android may run them up to an hour late.",
+                    AutomationReceiver.exactAllowed(a) ? a.label("Allowed", a.ts(13.5f), Ui.GREEN)
+                            : a.chip("Allow", () -> AutomationReceiver.openExactSettings(a))));
+            a.divider(g);
+        }
         g.addView(a.settingRow("Notification access",
                 "Lets automations run when a notification arrives and the agent read recent notifications when you ask.",
                 NotifyWatcher.granted(a) ? a.label("Allowed", a.ts(13.5f), Ui.GREEN)

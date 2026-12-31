@@ -252,6 +252,14 @@ final class Onboarding {
         b.grant = () -> open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                                      .setData(Uri.parse("package:" + a.getPackageName())));
         out.add(b);
+        if (Build.VERSION.SDK_INT >= 31) {
+            Perm al = new Perm();
+            al.title = "Alarms & reminders";
+            al.desc = "Lets automations start exactly on time (a daily brief at 8:00 runs at 8:00, not up to an hour later).";
+            al.granted = () -> AutomationReceiver.exactAllowed(a);
+            al.grant = () -> AutomationReceiver.openExactSettings(a);
+            out.add(al);
+        }
         Perm f = new Perm();
         f.title = "Files on this phone";
         f.desc = "Optional. Lets the agent read and edit files in your phone's shared storage (/sdcard) when you ask it to.";

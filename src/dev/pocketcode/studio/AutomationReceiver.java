@@ -128,7 +128,7 @@ public final class AutomationReceiver extends BroadcastReceiver {
             return;
         PendingIntent p = pending(c, id, t, PendingIntent.FLAG_UPDATE_CURRENT);
         // exact when allowed (USE_EXACT_ALARM / SCHEDULE_EXACT_ALARM): the inexact alarm got a 1 h window on Android 17
-        boolean exact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
+        boolean exact = exactAllowed(c);
         try {
             if (exact)
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
@@ -136,6 +136,39 @@ public final class AutomationReceiver extends BroadcastReceiver {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
         } catch (SecurityException e) {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
+        }
+    }
+    /** True when exact alarms are allowed (Android 12+: Settings › Alarms & reminders, or USE_EXACT_ALARM where honoured). */
+    static boolean exactAllowed(Context c) {
+        if (android.os.Build.VERSION.SDK_INT < 31)
+            return true;
+        try {
+            AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+            return am != null && am.canScheduleExactAlarms();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    /** Opens Settings › Alarms & reminders for this app (falls back to the app's details page); false if nothing opened. */
+    static boolean openExactSettings(Context c) {
+        Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                           .setData(android.net.Uri.parse("package:" + c.getPackageName()));
+        Intent d = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                           .setData(android.net.Uri.parse("package:" + c.getPackageName()));
+        if (!(c instanceof android.app.Activity)) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            d.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        try {
+            c.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            try {
+                c.startActivity(d);
+                return true;
+            } catch (Exception e2) {
+                return false;
+            }
         }
     }
     static void cancel(Context c, String id) {
@@ -162,7 +195,7 @@ public final class AutomationReceiver extends BroadcastReceiver {
         if (am == null || id == null || id.isEmpty() || at <= 0)
             return;
         PendingIntent p = oneOff(c, id, at, PendingIntent.FLAG_UPDATE_CURRENT);
-        boolean exact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
+        boolean exact = exactAllowed(c);
         try {
             if (exact)
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
@@ -216,7 +249,8 @@ public final class AutomationReceiver extends BroadcastReceiver {
     private static void handleReceive(Context c, Intent intent) {
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
-                || Intent.ACTION_TIMEZONE_CHANGED.equals(action) || Intent.ACTION_TIME_CHANGED.equals(action)) {
+                || Intent.ACTION_TIMEZONE_CHANGED.equals(action) || Intent.ACTION_TIME_CHANGED.equals(action)
+                || "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED".equals(action)) {
             scheduleAll(c);
             return;
         }
