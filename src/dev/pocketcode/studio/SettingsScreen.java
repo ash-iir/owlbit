@@ -163,6 +163,9 @@ final class SettingsScreen {
                          : MainActivity.firstLine(a.diagnostic),
                 a.online ? status : checking ? null : a.chip("Diagnostics", a::showDiagnostic)));
         a.divider(card);
+        card.addView(a.settingRow("Updates", "Owlbit " + Updater.current(a) + ". Checks when the app opens.",
+                a.chip("Check now", () -> Updater.check(a, true))));
+        a.divider(card);
         TextView[] rep = {null};
         rep[0] = a.chip("Report", () -> a.reportError("Manual report from Settings", rep[0]));
         card.addView(a.settingRow("Report a problem", "Send logs to Owlbit's GitHub issues.", rep[0]));

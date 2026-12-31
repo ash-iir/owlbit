@@ -166,6 +166,7 @@ public final class MainActivity extends Workspace {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
         applyAppearance();
         boot();
+        root.postDelayed(() -> Updater.onOpen(this), 2500); // what's new / update check on every open
         PocketService.onStop = () -> {
             CoMode co = CoMode.current;
             if (co != null && co.live)
@@ -188,6 +189,8 @@ public final class MainActivity extends Workspace {
         super.onResume();
         resumed = true;
         live = this;
+        if (root != null)
+            root.postDelayed(() -> Updater.check(this, false), 3000); // throttled to every 30 min
         Browser.shower = this::handoffPage;
         Browser.showerOwner = this;
         visible = true;
