@@ -5573,10 +5573,11 @@ public final class MainActivity extends Workspace {
             if (!levels.contains(lv))
                 lv = defaultEffort(m);
             if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
-                TextView tr = label("Trains on data", ts(11.5f), YELLOW);
-                press(tr, 0, 6, 0, () -> Privacy.show(this, m));
-                r.addView(tr);
-                gap(r, 8);
+                View tr = ag("brain", YELLOW, 15); // small mark; tap shows OpenCode's statement
+                tr.setContentDescription(Privacy.label());
+                press(tr, 0, 14, 0, () -> Privacy.show(this, m));
+                r.addView(tr, lp(28, 28));
+                gap(r, 6);
             }
             if (m.free() || Limits.resetAt(m.full) > 0) { // "Limit · back 09:40" while limited, else "Free"
                 TextView lim = label("", ts(11.5f), DIM);

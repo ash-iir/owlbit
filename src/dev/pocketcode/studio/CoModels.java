@@ -179,10 +179,11 @@ final class CoModels {
         if (!levels.contains(lv))
             lv = a.defaultEffort(m);
         if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
-            TextView tr = a.label("Trains on data", a.ts(11.5f), Ui.YELLOW);
-            a.press(tr, 0, 6, 0, () -> Privacy.show(a, m));
-            r.addView(tr);
-            a.gap(r, 8);
+            View tr = a.ag("brain", Ui.YELLOW, 15); // small mark; tap shows OpenCode's statement
+            tr.setContentDescription(Privacy.label());
+            a.press(tr, 0, 14, 0, () -> Privacy.show(a, m));
+            r.addView(tr, a.lp(28, 28));
+            a.gap(r, 6);
         }
         if (m.free()) {
             r.addView(a.label("Free", a.ts(11.5f), Ui.DIM));
