@@ -172,6 +172,11 @@ public final class MainActivity extends Workspace {
         super.onResume();
         resumed = true;
         visible = true;
+        if (pinned && chatScroll != null && stream != null) // back from the background: show the live end
+            chatScroll.post(() -> {
+                if (chatScroll != null && stream != null)
+                    chatScroll.scrollTo(0, Math.max(0, stream.getHeight() - chatScroll.getHeight()));
+            });
         if (Onboarding.showing != null)
             Onboarding.showing.refresh();
         if (project != null && tab == AGENT && !chatName.isEmpty() && unread().remove(key(project.root.getName(), chatName)))
@@ -1517,14 +1522,34 @@ public final class MainActivity extends Workspace {
         down.setBackground(bg(0xff1d1e22, 18, STRONG_LINE));
         down.setElevation(dp(4));
         down.setContentDescription("Scroll to bottom");
-        down.setOnClickListener(v -> chatScroll.smoothScrollTo(0, stream.getHeight()));
+        down.setOnClickListener(v -> {
+            pinned = true;
+            chatScroll.smoothScrollTo(0, stream.getHeight());
+        });
         FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         dlp.bottomMargin = dp(10);
         down.setVisibility(View.GONE);
         chatFrame.addView(down, dlp);
+        if (!chatName.equals(pinnedChat)) {
+            pinnedChat = chatName;
+            pinned = true;
+        }
+        LinearLayout st = stream;
+        ScrollView sc = chatScroll;
+        sc.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_MOVE || e.getAction() == MotionEvent.ACTION_UP)
+                sc.post(() -> pinned = st.getHeight() - (sc.getScrollY() + sc.getHeight()) < dp(72));
+            return false;
+        });
+        st.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (pinned && b - t != ob - ot && sc == chatScroll)
+                sc.post(() -> sc.scrollTo(0, Math.max(0, st.getHeight() - sc.getHeight())));
+        });
         chatScroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
             if (stream == null || chatScroll == null)
                 return;
+            if (stream.getHeight() - (y + chatScroll.getHeight()) < dp(72))
+                pinned = true; // a fling back to the bottom picks the live end up again
             boolean far = stream.getHeight() - (y + chatScroll.getHeight()) > dp(240);
             if (far && down.getVisibility() != View.VISIBLE) {
                 down.setVisibility(View.VISIBLE);
@@ -2233,6 +2258,11 @@ public final class MainActivity extends Workspace {
         chatMenu(project.root.getName(), chatName);
     }
 
+    int window = 60;
+    String windowChat = "";
+    /** The chat follows new content only while the reader is at the bottom (they didn't scroll up). */
+    boolean pinned = true;
+    String pinnedChat = "";
     LinearLayout group;
     TextView groupLabel;
     LinearLayout groupBody;
@@ -2259,7 +2289,25 @@ public final class MainActivity extends Workspace {
             stream.addView(intro, lp(F, W));
         }
         boolean turnHasReply = false;
-        for (int i = Math.max(0, messages.length() - 120); i < messages.length(); i++) {
+        if (!chatName.equals(windowChat)) {
+            windowChat = chatName;
+            window = 60;
+        }
+        int from = Math.max(0, messages.length() - window);
+        if (from > 0) {
+            TextView more = label("Show earlier messages", ts(13.5f), LINK);
+            more.setGravity(Gravity.CENTER);
+            press(more, 0, 12, 0, () -> {
+                int keepFromBottom = stream.getHeight() - chatScroll.getScrollY();
+                window += 60;
+                pinned = false;
+                render();
+                if (chatScroll != null)
+                    chatScroll.post(() -> chatScroll.scrollTo(0, Math.max(0, stream.getHeight() - keepFromBottom)));
+            });
+            stream.addView(more, margin(F, 40, 0, 0, 0, 8));
+        }
+        for (int i = from; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null)
                 continue;
@@ -2409,7 +2457,7 @@ public final class MainActivity extends Workspace {
     }
     void scrollDown() {
         ScrollView s = chatScroll;
-        if (s != null)
+        if (s != null && pinned)
             s.post(() -> {
                 if (s.getChildCount() > 0)
                     s.scrollTo(0, s.getChildAt(0).getHeight());
@@ -2718,6 +2766,8 @@ public final class MainActivity extends Workspace {
         chev.setRotation(-90);
         top.addView(chev, lp(16, 28));
         g.addView(top, lp(F, 30));
+        if (!failure)
+            imageStrip(g, payload);
         LinearLayout detail = col();
         detail.setBackground(bg(CODE_BG, 10, LINE));
         pad(detail, 12, 10);
@@ -3366,6 +3416,7 @@ public final class MainActivity extends Workspace {
             chunk.append(ln).append('\n');
         }
         proseText(box, chunk.toString().trim(), false, false, true);
+        imageStrip(box, text);
     }
     void proseText(LinearLayout box, String text, boolean me, boolean error, boolean md) {
         if (text.isEmpty())
@@ -3373,9 +3424,14 @@ public final class MainActivity extends Workspace {
         TextView v = label("", ts(14.5f), error ? RED : TEXT);
         v.setLineSpacing(dp(4), 1);
         v.setTextIsSelectable(!me); // your own bubbles: tap = actions, long-press = menu (Copy is there)
-        v.setText(md ? markdown(text) : text);
         if (md)
-            mdLinks(v);
+            v.setText(markdown(text));
+        else {
+            SpannableStringBuilder plain = new SpannableStringBuilder();
+            linkText(plain, text);
+            v.setText(plain);
+        }
+        mdLinks(v);
         box.addView(v);
     }
 
@@ -3477,12 +3533,49 @@ public final class MainActivity extends Workspace {
         frame.addView(hs, new FrameLayout.LayoutParams(F, W));
         return frame;
     }
+    static final Pattern BARE_URL = Pattern.compile("(?i)\\b(https?://|www\\.)[^\\s<>\"'`]+");
+    /** Plain text with any bare web address made tappable. */
+    void linkText(SpannableStringBuilder out, String text) {
+        Matcher u = BARE_URL.matcher(text);
+        int last = 0;
+        while (u.find()) {
+            int end = u.end();
+            while (end > u.start() && ".,;:!?)]}'\"".indexOf(text.charAt(end - 1)) >= 0) {
+                if (text.charAt(end - 1) == ')' && text.substring(u.start(), end).contains("("))
+                    break; // keep a balanced (…) inside a wiki-style address
+                end--;
+            }
+            out.append(text, last, u.start());
+            int s = out.length();
+            String url = text.substring(u.start(), end);
+            out.append(url);
+            out.setSpan(linkSpan(url.toLowerCase(Locale.ROOT).startsWith("www.") ? "https://" + url : url), s,
+                    out.length(), 17);
+            last = end;
+        }
+        out.append(text, last, text.length());
+    }
+    ClickableSpan linkSpan(String url) {
+        return new ClickableSpan() {
+            public void onClick(View w) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception e) {
+                    tip("Can’t open link");
+                }
+            }
+            public void updateDrawState(TextPaint p) {
+                p.setColor(LINK);
+                p.setUnderlineText(false);
+            }
+        };
+    }
     /** Inline markdown: `code`, **bold**, *italic*, ~~strike~~, [links](url). */
     void mdInline(SpannableStringBuilder out, String src) {
         Matcher m = MD_INLINE.matcher(src);
         int last = 0;
         while (m.find()) {
-            out.append(src, last, m.start());
+            linkText(out, src.substring(last, m.start()));
             int s = out.length();
             if (m.group(1) != null) {
                 // inline code: hair spaces keep the drawn background off neighbouring letters
@@ -3519,7 +3612,7 @@ public final class MainActivity extends Workspace {
             }
             last = m.end();
         }
-        out.append(src, last, src.length());
+        linkText(out, src.substring(last));
     }
     /** Selectable text keeps long-press selection; a quick tap on a link opens it. */
     void mdLinks(TextView v) {
@@ -3589,7 +3682,23 @@ public final class MainActivity extends Workspace {
             p.setColor(col);
         }
     }
+    final LinkedHashMap<String, CharSequence> mdCache = new LinkedHashMap<String, CharSequence>(64, .75f, true) {
+        protected boolean removeEldestEntry(Map.Entry<String, CharSequence> e) {
+            return size() > 160;
+        }
+    };
     CharSequence markdown(String source) {
+        if (source == null)
+            return "";
+        CharSequence hit = mdCache.get(source);
+        if (hit != null)
+            return hit;
+        CharSequence made = markdownNow(source);
+        if (source.length() < 40000)
+            mdCache.put(source, made);
+        return made;
+    }
+    CharSequence markdownNow(String source) {
         if (source != null && source.contains("<speak")) // spoken copy for the call voice, never shown
             source = source.replaceAll("(?s)\\s*<speak[^>]*>.*?(</speak>|$)", "").trim();
         SpannableStringBuilder out = new SpannableStringBuilder();
@@ -3669,6 +3778,167 @@ public final class MainActivity extends Workspace {
         while (out.length() > 0 && out.charAt(out.length() - 1) == '\n')
             out.delete(out.length() - 1, out.length());
         return out;
+    }
+
+    // ------------------------------------------------------------------ image previews
+    static final Pattern IMAGE_REF = Pattern.compile(
+            "(?i)(https?://[^\\s<>\"'`()\\[\\]]+?|[~./\\w-][^\\s<>\"'`()\\[\\]:*?|]*?)\\.(png|jpe?g|gif|webp|bmp)\\b");
+    static final android.util.LruCache<String, Bitmap> THUMBS = new android.util.LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        protected int sizeOf(String k, Bitmap b) {
+            return b.getByteCount();
+        }
+    };
+    static final java.util.concurrent.ExecutorService PICS = java.util.concurrent.Executors.newFixedThreadPool(2);
+    /** Image files or links mentioned in a reply or a command's output: thumbnails, tap for a full view. */
+    void imageStrip(LinearLayout box, String text) {
+        if (text == null || text.length() > 60000 || project == null)
+            return;
+        LinkedHashSet<String> refs = new LinkedHashSet<>();
+        Matcher m = IMAGE_REF.matcher(text);
+        while (m.find() && refs.size() < 6) {
+            String ref = m.group().replaceAll("^[`'\"(]+", "");
+            if (ref.toLowerCase(Locale.ROOT).startsWith("http")) {
+                refs.add(ref);
+                continue;
+            }
+            File f = imageFile(ref);
+            if (f != null)
+                refs.add(f.getAbsolutePath());
+        }
+        if (refs.isEmpty())
+            return;
+        LinearLayout strip = row();
+        for (String ref : refs) {
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(bg(0xff17181b, 12, LINE));
+            iv.setClipToOutline(true);
+            iv.setContentDescription("Image preview");
+            iv.setOnClickListener(v -> showImage(ref));
+            strip.addView(iv, margin(120, 120, 0, 0, 8, 0));
+            loadThumb(iv, ref, dp(240));
+        }
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(strip);
+        box.addView(hs, margin(F, W, 0, 8, 0, 4));
+    }
+    File imageFile(String ref) {
+        try {
+            if (ref.startsWith("~/"))
+                ref = ref.substring(2);
+            File f = new File(ref);
+            File[] tries = f.isAbsolute() ? new File[] {f}
+                    : new File[] {new File(project.files, ref), new File(project.stage, ref), new File(project.root, ref)};
+            for (File t : tries)
+                if (t.isFile() && t.length() > 0 && t.length() < 40L * 1024 * 1024)
+                    return t;
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+    void loadThumb(ImageView iv, String ref, int px) {
+        String key = ref + "@" + px;
+        Bitmap hit = THUMBS.get(key);
+        if (hit != null) {
+            iv.setImageBitmap(hit);
+            return;
+        }
+        PICS.submit(() -> {
+            Bitmap b = decodeImage(ref, px);
+            if (b == null) {
+                runOnUiThread(() -> {
+                    View p = (View) iv.getParent();
+                    if (p != null)
+                        iv.setVisibility(View.GONE);
+                });
+                return;
+            }
+            THUMBS.put(key, b);
+            runOnUiThread(() -> iv.setImageBitmap(b));
+        });
+    }
+    /** A local file, or a web image fetched once into the cache folder; scaled down to about px wide. */
+    Bitmap decodeImage(String ref, int px) {
+        try {
+            File f;
+            if (ref.toLowerCase(Locale.ROOT).startsWith("http")) {
+                f = new File(getCacheDir(), "img-" + Integer.toHexString(ref.hashCode()));
+                if (!f.isFile()) {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(ref).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(15000);
+                    c.setInstanceFollowRedirects(true);
+                    if (c.getResponseCode() != 200 || c.getContentLength() > 15 * 1024 * 1024)
+                        return null;
+                    File part = new File(f.getPath() + ".part");
+                    try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+                        byte[] buf = new byte[16384];
+                        long total = 0;
+                        for (int n; (n = in.read(buf)) > 0;) {
+                            total += n;
+                            if (total > 15L * 1024 * 1024)
+                                return null;
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    part.renameTo(f);
+                }
+            } else
+                f = new File(ref);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getPath(), o);
+            if (o.outWidth <= 0)
+                return null;
+            int sample = 1;
+            while (o.outWidth / (sample * 2) >= px)
+                sample *= 2;
+            o = new BitmapFactory.Options();
+            o.inSampleSize = sample;
+            return BitmapFactory.decodeFile(f.getPath(), o);
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        }
+    }
+    /** Full-screen view of one image; tap or swipe away to close. */
+    void showImage(String ref) {
+        Dialog d = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        FrameLayout f = new FrameLayout(this);
+        f.setBackgroundColor(0xff000000);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        f.addView(iv, new FrameLayout.LayoutParams(F, F));
+        TextView name = label(ref.substring(ref.lastIndexOf('/') + 1), ts(13), 0xccffffff);
+        oneLine(name);
+        pad(name, 16, 12);
+        f.addView(name, new FrameLayout.LayoutParams(F, W, Gravity.BOTTOM));
+        float[] y0 = {0};
+        f.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN)
+                y0[0] = e.getRawY();
+            else if (e.getAction() == MotionEvent.ACTION_MOVE)
+                iv.setTranslationY(e.getRawY() - y0[0]);
+            else if (e.getAction() == MotionEvent.ACTION_UP) {
+                if (Math.abs(e.getRawY() - y0[0]) > dp(90) || Math.abs(e.getRawY() - y0[0]) < dp(6))
+                    d.dismiss();
+                else
+                    iv.animate().translationY(0).setDuration(150).start();
+            }
+            return true;
+        });
+        d.setContentView(f);
+        d.show();
+        int px = getResources().getDisplayMetrics().widthPixels;
+        PICS.submit(() -> {
+            Bitmap b = decodeImage(ref, px);
+            runOnUiThread(() -> {
+                if (b != null)
+                    iv.setImageBitmap(b);
+                else
+                    name.setText("Can’t open this image");
+            });
+        });
     }
 
     // ------------------------------------------------------------------ thinking line (shimmer)
@@ -5067,6 +5337,7 @@ public final class MainActivity extends Workspace {
     void send(String text) {
         if (!idle(() -> send(text)))
             return;
+        pinned = true;
         hideIme();
         boolean planFlag = false;
         String body = text;
