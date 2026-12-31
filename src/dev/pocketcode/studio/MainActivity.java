@@ -279,13 +279,23 @@ public final class MainActivity extends Workspace {
         job("Starting OpenCode", false,
                 ()
                         -> {
-                    try {
-                        engine.start();
-                        online = true;
-                        diagnostic = "";
-                    } catch (Exception e) {
-                        online = false;
-                        diagnostic = message(e);
+                    // A cold start can lose a race (phone busy, previous engine still exiting): retry before
+                    // showing the engine as unavailable.
+                    for (int attempt = 0; attempt < 3; attempt++) {
+                        try {
+                            engine.start();
+                            online = true;
+                            diagnostic = "";
+                            break;
+                        } catch (Exception e) {
+                            online = false;
+                            diagnostic = message(e);
+                            try {
+                                Thread.sleep(1500L * (attempt + 1));
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
                     }
                 },
                 () -> {
@@ -5156,134 +5166,291 @@ public final class MainActivity extends Workspace {
             return ((JSONObject) o).optString("label", ((JSONObject) o).optString("value"));
         return String.valueOf(o);
     }
-    /** Interactive card for an OpenCode form: one choice list / text box per field, Skip + Submit. */
+    /** Selection mark drawn like the app's radio sheet (circle) or checkbox (rounded square with a tick). */
+    View selMark(boolean multi, boolean[] on) {
+        return new View(this) {
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override
+            protected void onDraw(Canvas c) {
+                float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                if (multi) {
+                    float h = dp(9);
+                    RectF r = new RectF(cx - h, cy - h, cx + h, cy + h);
+                    if (on[0]) {
+                        p.setStyle(Paint.Style.FILL);
+                        p.setColor(0xffffffff);
+                        c.drawRoundRect(r, dp(5), dp(5), p);
+                        p.setStyle(Paint.Style.STROKE);
+                        p.setStrokeWidth(dp(2));
+                        p.setStrokeCap(Paint.Cap.ROUND);
+                        p.setStrokeJoin(Paint.Join.ROUND);
+                        p.setColor(0xff111114);
+                        Path t = new Path();
+                        t.moveTo(cx - dp(4.5f), cy + dp(0.2f));
+                        t.lineTo(cx - dp(1.2f), cy + dp(3.4f));
+                        t.lineTo(cx + dp(4.8f), cy - dp(3.4f));
+                        c.drawPath(t, p);
+                    } else {
+                        p.setStyle(Paint.Style.STROKE);
+                        p.setStrokeWidth(dp(1.6f));
+                        p.setColor(0xff9a9ba1);
+                        c.drawRoundRect(r, dp(5), dp(5), p);
+                    }
+                } else {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(dp(2));
+                    p.setColor(on[0] ? 0xffe3e3ff : 0xff9a9ba1);
+                    c.drawCircle(cx, cy, dp(9), p);
+                    if (on[0]) {
+                        p.setStyle(Paint.Style.FILL);
+                        c.drawCircle(cx, cy, dp(4.5f), p);
+                    }
+                }
+            }
+        };
+    }
+    static String optionHint(Object o) {
+        return o instanceof JSONObject ? ((JSONObject) o).optString("description", "") : "";
+    }
+    /**
+     * Interactive card for an OpenCode form (question tool…). One question per step: tapping an option only selects
+     * it (radio for single choice, checkbox for multiple); Next/Submit sends. Several questions get "1 of 3",
+     * a step bar and Back, so every answer can be changed before the form is sent.
+     */
     View formCard(Approval ap) {
         LinearLayout c = col();
         c.setBackground(bg(ELEVATED, 16, STRONG_LINE));
         pad(c, 16, 14);
-        LinearLayout top = row();
-        top.addView(ag("help", TEXT, 18), lp(22, 22));
-        gap(top, 10);
-        top.addView(label(ap.title, ts(15), TEXT), weight(0, W));
-        c.addView(top);
-        JSONArray fields = ap.form.optJSONArray("fields");
-        List<Runnable> collect = new ArrayList<>();
-        JSONObject answer = new JSONObject();
-        int visible = 0;
-        for (int i = 0; fields != null && i < fields.length(); i++) {
-            JSONObject f = fields.optJSONObject(i);
+        JSONArray all = ap.form.optJSONArray("fields");
+        List<JSONObject> fs = new ArrayList<>();
+        for (int i = 0; all != null && i < all.length(); i++) {
+            JSONObject f = all.optJSONObject(i);
             if (f != null && !f.optBoolean("hidden", false))
-                visible++;
+                fs.add(f);
         }
-        final boolean single = visible == 1;
-        Runnable[] submit = new Runnable[1];
-        for (int i = 0; fields != null && i < fields.length(); i++) {
-            JSONObject f = fields.optJSONObject(i);
-            if (f == null || f.optBoolean("hidden", false))
-                continue;
-            String key = f.optString("key");
-            String desc = f.optString("description", f.optString("title", ""));
-            gap(c, 10);
-            if (!desc.isEmpty()) {
-                TextView dv = label(desc, ts(14), NAV);
-                dv.setLineSpacing(dp(2), 1);
-                c.addView(dv);
-                gap(c, 8);
-            }
-            String type = f.optString("type", "string");
-            JSONArray opts = f.optJSONArray("options");
-            if ("boolean".equals(type))
-                opts = new JSONArray().put("true").put("false");
-            boolean multi = type.contains("array") || type.contains("multi") || f.optBoolean("multiple", false);
-            if (opts != null && opts.length() > 0) {
-                List<TextView> rows = new ArrayList<>();
-                Set<String> picked = new LinkedHashSet<>();
-                JSONArray o = opts;
-                for (int j = 0; j < o.length(); j++) {
-                    String value = optionValue(o.opt(j)), text = optionLabel(o.opt(j));
-                    TextView r = label(text, ts(14), TEXT);
-                    pad(r, 14, 10);
-                    r.setBackground(bg(CONTROL, 12, LINE));
-                    rows.add(r);
-                    r.setOnClickListener(v -> {
-                        if (multi) {
-                            if (!picked.remove(value))
-                                picked.add(value);
-                        } else {
-                            picked.clear();
-                            picked.add(value);
-                        }
-                        for (int k = 0; k < rows.size(); k++) {
-                            boolean on = picked.contains(optionValue(o.opt(k)));
-                            rows.get(k).setBackground(bg(on ? SEL_BG : CONTROL, 12, on ? ACCENT : LINE));
-                        }
-                        if (single && !multi && submit[0] != null)
-                            submit[0].run();
-                    });
-                    c.addView(r, margin(F, W, 0, 0, 0, 6));
-                }
-                collect.add(() -> {
-                    try {
-                        if (picked.isEmpty())
-                            return;
-                        if ("boolean".equals(type))
-                            answer.put(key, "true".equals(picked.iterator().next()));
-                        else if (multi)
-                            answer.put(key, new JSONArray(picked));
-                        else
-                            answer.put(key, picked.iterator().next());
-                    } catch (JSONException ignored) {
-                    }
-                });
-            }
-            if (opts == null || opts.length() == 0 || f.optBoolean("custom", false)) {
-                EditText in = input(opts != null && opts.length() > 0 ? "Or type your own answer" : "Your answer");
-                c.addView(in, lp(F, W));
-                collect.add(() -> {
-                    String t = in.getText().toString().trim();
-                    if (!t.isEmpty())
-                        try {
-                            answer.put(key, t);
-                        } catch (JSONException ignored) {
-                        }
-                });
-            }
+        int n = fs.size();
+        List<Set<String>> picked = new ArrayList<>();
+        String[] typed = new String[n];
+        for (int i = 0; i < n; i++) {
+            picked.add(new LinkedHashSet<>());
+            typed[i] = "";
         }
-        gap(c, 12);
-        LinearLayout actions = row();
-        spacer(actions);
-        actions.addView(chip("Skip", () -> ap.answer.complete(false)));
-        gap(actions, 8);
-        submit[0] = () -> {
-            for (Runnable r : collect) r.run();
-            for (int i = 0; fields != null && i < fields.length(); i++) {
-                JSONObject f = fields.optJSONObject(i);
-                if (f != null && f.optBoolean("required", false) && !f.optBoolean("hidden", false)
-                        && !answer.has(f.optString("key"))) {
-                    tip("Answer “" + firstLine(f.optString("description", f.optString("key"))) + "”");
-                    return;
-                }
-            }
+        int[] step = {0};
+        JSONObject answer = new JSONObject();
+        Runnable[] show = new Runnable[1];
+        Runnable finish = () -> {
             StringBuilder sum = new StringBuilder();
-            for (Iterator<String> it = answer.keys(); it.hasNext();) {
-                Object v = answer.opt(it.next());
-                sum.append(sum.length() > 0 ? ", " : "").append(String.valueOf(v));
+            try {
+                for (int i = 0; i < n; i++) {
+                    JSONObject f = fs.get(i);
+                    String key = f.optString("key"), type = f.optString("type", "string");
+                    Set<String> p = picked.get(i);
+                    boolean multi = type.contains("array") || type.contains("multi") || f.optBoolean("multiple", false);
+                    List<String> labels = new ArrayList<>();
+                    JSONArray opts = f.optJSONArray("options");
+                    for (int j = 0; opts != null && j < opts.length(); j++)
+                        if (p.contains(optionValue(opts.opt(j))))
+                            labels.add(optionLabel(opts.opt(j)));
+                    if ("boolean".equals(type)) {
+                        if (!p.isEmpty())
+                            answer.put(key, "true".equals(p.iterator().next()));
+                        labels.clear();
+                        if (!p.isEmpty())
+                            labels.add("true".equals(p.iterator().next()) ? "Yes" : "No");
+                    } else if (multi) {
+                        JSONArray arr = new JSONArray(p);
+                        if (!typed[i].isEmpty()) {
+                            arr.put(typed[i]);
+                            labels.add(typed[i]);
+                        }
+                        if (arr.length() > 0)
+                            answer.put(key, arr);
+                    } else if (!typed[i].isEmpty()) {
+                        answer.put(key, typed[i]);
+                        labels.clear();
+                        labels.add(typed[i]);
+                    } else if (!p.isEmpty())
+                        answer.put(key, p.iterator().next());
+                    if (!labels.isEmpty())
+                        sum.append(sum.length() > 0 ? " · " : "").append(TextUtils.join(", ", labels));
+                }
+            } catch (JSONException ignored) {
             }
             ap.summary = sum.toString();
             ap.result = answer;
             ap.answer.complete(true);
         };
-        TextView send = primary("Submit", () -> submit[0].run());
-        send.setFilterTouchesWhenObscured(true);
-        actions.addView(send);
-        c.addView(actions, lp(F, W));
+        show[0] = () -> {
+            c.removeAllViews();
+            int s = step[0];
+            JSONObject f = fs.get(s);
+            String type = f.optString("type", "string");
+            JSONArray opts = f.optJSONArray("options");
+            if ("boolean".equals(type))
+                opts = new JSONArray().put("true").put("false");
+            boolean multi = type.contains("array") || type.contains("multi") || f.optBoolean("multiple", false);
+            boolean hasOpts = opts != null && opts.length() > 0;
+            boolean custom = !hasOpts || f.optBoolean("custom", false);
+            Set<String> p = picked.get(s);
+            LinearLayout top = row();
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(ag("help", NAV, 17), lp(20, 20));
+            gap(top, 10);
+            String head = f.optString("title", "").trim();
+            if (head.isEmpty() || n == 1)
+                head = ap.title;
+            TextView ht = label(head, ts(14.5f), TEXT);
+            oneLine(ht);
+            top.addView(ht, weight(0, W));
+            if (n > 1) {
+                gap(top, 8);
+                top.addView(label((s + 1) + " of " + n, ts(12), MUTED));
+            }
+            c.addView(top);
+            if (n > 1) {
+                gap(c, 10);
+                LinearLayout bar = row();
+                for (int i = 0; i < n; i++) {
+                    View seg = new View(this);
+                    boolean done = i < s || !picked.get(i).isEmpty() || !typed[i].isEmpty();
+                    seg.setBackground(bg(i == s ? ACCENT : done ? 0xff3d5f9c : STRONG_LINE, 2, 0));
+                    LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(0, dp(3), 1);
+                    if (i > 0)
+                        sl.leftMargin = dp(4);
+                    bar.addView(seg, sl);
+                }
+                c.addView(bar, lp(F, 3));
+            }
+            String desc = f.optString("description", "").trim();
+            if (!desc.isEmpty() && !desc.equals(head)) {
+                gap(c, 10);
+                TextView dv = label(desc, ts(14), NAV);
+                dv.setLineSpacing(dp(2), 1);
+                c.addView(dv);
+            }
+            gap(c, 10);
+            TextView next = primary(s == n - 1 ? "Submit" : "Next", () -> {});
+            next.setFilterTouchesWhenObscured(true);
+            boolean required = f.optBoolean("required", hasOpts);
+            Runnable refresh = () -> {
+                boolean ok = !required || !p.isEmpty() || !typed[s].isEmpty();
+                next.setEnabled(ok);
+                next.setAlpha(ok ? 1f : .4f);
+            };
+            EditText[] in = new EditText[1];
+            List<boolean[]> marks = new ArrayList<>();
+            List<View> markViews = new ArrayList<>();
+            List<LinearLayout> rowViews = new ArrayList<>();
+            JSONArray o = opts;
+            Runnable paint = () -> {
+                for (int k = 0; k < rowViews.size(); k++) {
+                    boolean on = p.contains(optionValue(o.opt(k)));
+                    marks.get(k)[0] = on;
+                    markViews.get(k).invalidate();
+                    LinearLayout rv = rowViews.get(k);
+                    rv.setBackground(new android.graphics.drawable.RippleDrawable(
+                            android.content.res.ColorStateList.valueOf(0x22ffffff),
+                            bg(on ? SEL_BG : 0, 12, on ? SEL_EDGE : STRONG_LINE), bg(0xffffffff, 12, 0)));
+                }
+            };
+            for (int j = 0; hasOpts && j < o.length(); j++) {
+                String value = optionValue(o.opt(j)), hint = optionHint(o.opt(j));
+                LinearLayout r = row();
+                r.setGravity(Gravity.CENTER_VERTICAL);
+                pad(r, 12, hint.isEmpty() ? 11 : 10);
+                boolean[] on = {p.contains(value)};
+                View m = selMark(multi, on);
+                r.addView(m, lp(22, 22));
+                gap(r, 12);
+                LinearLayout t = col();
+                t.addView(label(optionLabel(o.opt(j)), ts(14), TEXT));
+                if (!hint.isEmpty()) {
+                    gap(t, 2);
+                    TextView hv = label(hint, ts(12.5f), MUTED);
+                    hv.setLineSpacing(dp(1), 1);
+                    t.addView(hv);
+                }
+                r.addView(t, weight(0, W));
+                r.setClickable(true);
+                r.setOnClickListener(v -> {
+                    if (multi) {
+                        if (!p.remove(value))
+                            p.add(value);
+                    } else {
+                        p.clear();
+                        p.add(value);
+                        if (in[0] != null && in[0].length() > 0) {
+                            typed[s] = "";
+                            in[0].setText("");
+                        }
+                    }
+                    paint.run();
+                    refresh.run();
+                });
+                marks.add(on);
+                markViews.add(m);
+                rowViews.add(r);
+                c.addView(r, margin(F, W, 0, 0, 0, 6));
+            }
+            paint.run();
+            if (custom) {
+                EditText e = input(hasOpts ? "Or type your own answer" : "Your answer");
+                e.setText(typed[s]);
+                e.addTextChangedListener(new TextWatcher() {
+                    public void beforeTextChanged(CharSequence a, int b, int x, int y) {}
+                    public void onTextChanged(CharSequence a, int b, int x, int y) {}
+                    public void afterTextChanged(Editable a) {
+                        typed[s] = a.toString().trim();
+                        if (!multi && !typed[s].isEmpty() && !p.isEmpty()) {
+                            p.clear();
+                            paint.run();
+                        }
+                        refresh.run();
+                    }
+                });
+                in[0] = e;
+                c.addView(e, margin(F, W, 0, hasOpts ? 2 : 0, 0, 0));
+            }
+            gap(c, 12);
+            LinearLayout actions = row();
+            actions.setGravity(Gravity.CENTER_VERTICAL);
+            actions.addView(chip("Skip", () -> ap.answer.complete(false)));
+            spacer(actions);
+            if (s > 0) {
+                actions.addView(chip("Back", () -> {
+                    step[0]--;
+                    show[0].run();
+                }));
+                gap(actions, 8);
+            }
+            next.setOnClickListener(v -> {
+                if (!next.isEnabled())
+                    return;
+                hideIme();
+                if (s < n - 1) {
+                    step[0]++;
+                    show[0].run();
+                } else
+                    finish.run();
+            });
+            actions.addView(next);
+            c.addView(actions, lp(F, W));
+            refresh.run();
+        };
+        if (n == 0) {
+            ap.answer.complete(false);
+            return c;
+        }
+        show[0].run();
         ap.answer.whenComplete((v, e) -> runOnUiThread(() -> {
             c.removeAllViews();
             boolean ok = Boolean.TRUE.equals(v) && ap.result != null;
             LinearLayout done = row();
+            done.setGravity(Gravity.CENTER_VERTICAL);
             done.addView(icon(ok ? "check" : "close", ok ? GREEN : MUTED, 15), lp(18, 18));
             gap(done, 8);
-            TextView t = label(ap.title + " · " + (ok ? ap.summary : "Skipped"), ts(12.5f), muted());
+            String what = ok ? (ap.summary.isEmpty() ? "Answered" : ap.summary) : "Skipped";
+            TextView t = label(ap.title + " · " + what, ts(12.5f), muted());
             oneLine(t);
             done.addView(t, weight(0, W));
             c.addView(done);

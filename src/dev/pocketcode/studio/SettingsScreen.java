@@ -155,7 +155,9 @@ final class SettingsScreen {
         a.divider(card);
         TextView status = a.label(a.online ? "●  Ready" : "●  Unavailable", a.sp(14), a.online ? Ui.BLUE : Ui.RED);
         card.addView(a.settingRow("Engine status",
-                a.online ? "The on-device OpenCode engine is running." : "The engine could not start.",
+                a.online ? "The on-device OpenCode engine is running."
+                         : a.diagnostic == null || a.diagnostic.isEmpty() ? "The engine could not start."
+                         : MainActivity.firstLine(a.diagnostic),
                 a.online ? status : a.chip("Diagnostics", a::showDiagnostic)));
         a.divider(card);
         card.addView(a.settingRow("Open source notices", "Licenses for the bundled engine and libraries.",
