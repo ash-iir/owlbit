@@ -7,7 +7,7 @@ import java.util.*;
 import org.json.*;
 
 /**
- * Fires scheduled automations (AlarmManager, inexact setAndAllowWhileIdle). On fire it re-arms the next run and
+ * Fires scheduled automations (AlarmManager, exact setExactAndAllowWhileIdle when allowed, else inexact). On fire it re-arms the next run and
  * opens MainActivity with extra {@link #EXTRA} = automation id; if Android blocks the background activity start,
  * the "Automation due" notification opens it instead. Also re-arms everything on BOOT_COMPLETED.
  */
@@ -85,8 +85,18 @@ public final class AutomationReceiver extends BroadcastReceiver {
         long t = next(o, System.currentTimeMillis());
         PendingIntent p = pending(c, id, PendingIntent.FLAG_UPDATE_CURRENT);
         am.cancel(p);
-        if (t > 0)
+        if (t <= 0)
+            return;
+        // exact when allowed (USE_EXACT_ALARM / SCHEDULE_EXACT_ALARM): the inexact alarm got a 1 h window on Android 17
+        boolean exact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
+        try {
+            if (exact)
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
+            else
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
+        } catch (SecurityException e) {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
+        }
     }
     static void cancel(Context c, String id) {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);

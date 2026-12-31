@@ -49,6 +49,8 @@ final class WebAgent {
     private WebView web;
     private volatile boolean loading;
     private volatile long lastFinish;
+    /** Bumped on every navigation start or history change, so an action can tell whether it navigated. */
+    private volatile int navSeq;
     private final ArrayDeque<String> console = new ArrayDeque<>();
     private int w, h;
 
@@ -95,6 +97,11 @@ final class WebAgent {
                 @Override
                 public void onPageStarted(WebView v, String url, Bitmap icon) {
                     loading = true;
+                    navSeq++;
+                }
+                @Override
+                public void doUpdateVisitedHistory(WebView v, String url, boolean reload) {
+                    navSeq++;
                 }
                 @Override
                 public void onPageFinished(WebView v, String url) {
@@ -153,6 +160,24 @@ final class WebAgent {
     private String page(String body) throws Exception {
         return unq(evalRaw("(function(){" + LIB + "var T=window.__owlT;" + body + "})()", 20_000));
     }
+    /**
+     * After a tap or key press: a link starts its navigation a moment later, so first wait (up to 2.5 s) for a
+     * navigation start, a history change or a new URL, then for the load. Without this the result named the old page.
+     */
+    private void settle(int seq, String before, long maxMs) throws Exception {
+        long end = SystemClock.uptimeMillis() + 2500;
+        while (SystemClock.uptimeMillis() < end) {
+            if (navSeq != seq || loading)
+                break;
+            Thread.sleep(100);
+            try {
+                if (!String.valueOf(url()).equals(before))
+                    break;
+            } catch (Exception ignored) {
+            }
+        }
+        waitLoad(maxMs);
+    }
     private void waitLoad(long maxMs) throws InterruptedException {
         long end = SystemClock.uptimeMillis() + maxMs;
         Thread.sleep(300);
@@ -209,9 +234,11 @@ final class WebAgent {
                     return error("No such element. Read the page again (ids change after navigation).");
                 if (!"js".equals(r)) {
                     JSONObject p = new JSONObject(r);
+                    int seq = navSeq;
+                    String before = url();
                     tap((float) p.getDouble("x"), (float) p.getDouble("y"));
-                    waitLoad(15_000);
-                    return text("Clicked " + p.optString("d") + ". Now on " + url());
+                    settle(seq, before, 15_000);
+                    return text("Clicked " + p.optString("d") + ". Now on " + url() + nav(before));
                 }
                 waitLoad(15_000);
                 return text("Clicked. Now on " + url());
@@ -231,9 +258,11 @@ final class WebAgent {
                 String key = a.optString("key", "Enter");
                 if (a.has("id") || a.has("selector"))
                     page("var e=T.pick(" + target(a) + ");if(e)e.focus();return '';");
+                int seq = navSeq;
+                String before = url();
                 key(key);
-                waitLoad(10_000);
-                return text("Pressed " + key + ". Now on " + url());
+                settle(seq, before, 10_000);
+                return text("Pressed " + key + ". Now on " + url() + nav(before));
             }
             case "selectOption": {
                 String v = a.optString("value", a.optString("option", ""));
@@ -320,6 +349,17 @@ final class WebAgent {
             return null;
         }, 5000);
         waitLoad(45_000);
+    }
+    /** Names the page title when the action moved to another page. */
+    private String nav(String before) {
+        try {
+            String now = url();
+            if (now.equals(before))
+                return " (same page)";
+            return ". Title: " + page("return document.title;");
+        } catch (Exception e) {
+            return "";
+        }
     }
     String url() throws Exception {
         ensure();

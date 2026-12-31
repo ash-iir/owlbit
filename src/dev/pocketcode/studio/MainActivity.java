@@ -188,6 +188,8 @@ public final class MainActivity extends Workspace {
         Browser.shower = this::handoffPage;
         Browser.showerOwner = this;
         visible = true;
+        MAIN_HANDLER.removeCallbacks(agoTick);
+        MAIN_HANDLER.post(agoTick);
         if (pinned && chatScroll != null && stream != null) // back from the background: show the live end
             chatScroll.post(() -> {
                 if (chatScroll != null && stream != null)
@@ -1040,7 +1042,12 @@ public final class MainActivity extends Workspace {
             gap(r, 8);
         }
         if (!live)
-            r.addView(label(ago(sortTime(m, f)), ts(14.5f), muted()));
+        {
+            long at = sortTime(m, f);
+            TextView tv = label(ago(at), ts(14.5f), muted());
+            tv.setTag(new Ago(at));
+            r.addView(tv);
+        }
         press(r, 0, 10, 0, () -> openConversation(projectName, f.getName()));
         r.setOnLongClickListener(v -> {
             chatMenu(projectName, f.getName());
@@ -1050,6 +1057,34 @@ public final class MainActivity extends Workspace {
     }
     long sortTime(Meta m, File f) {
         return "prompt".equals(prefs.getString("ag.sort", "updated")) ? m.prompted : f.lastModified();
+    }
+    /** Tag on a "5m" label so the minute ticker keeps it current while the list stays on screen. */
+    static final class Ago {
+        final long t;
+        Ago(long t) {
+            this.t = t;
+        }
+    }
+    private final Runnable agoTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!visible)
+                return;
+            refreshAgo(getWindow().getDecorView());
+            MAIN_HANDLER.postDelayed(this, 30_000);
+        }
+    };
+    static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static void refreshAgo(View v) {
+        if (v instanceof TextView && v.getTag() instanceof Ago) {
+            String now = ago(((Ago) v.getTag()).t);
+            if (!now.contentEquals(((TextView) v).getText()))
+                ((TextView) v).setText(now);
+        } else if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                refreshAgo(g.getChildAt(i));
+        }
     }
     static String ago(long t) {
         long s = Math.max(0, (System.currentTimeMillis() - t) / 1000);

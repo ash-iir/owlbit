@@ -565,15 +565,27 @@ abstract class Ui extends Activity {
         SheetDialog d = new SheetDialog();
         LinearLayout box = col();
         box.setPadding(0, 0, 0, dp(8));
+        boolean searchable = options.length > 12; // long lists get search (owner rule)
+        LinearLayout top = col();
         if (title != null) {
             TextView t = label(title, ts(13), MUTED);
             pad(t, 20, 11);
-            box.addView(t);
+            (searchable ? top : box).addView(t);
+        }
+        EditText search = null;
+        java.util.List<View[]> rows = new java.util.ArrayList<>();
+        if (searchable) {
+            search = input("Search");
+            search.setBackground(bg(0xff0f0f12, 22, LINE));
+            search.setTextSize(14);
+            pad(search, 16, 9);
+            top.addView(search, margin(F, 42, 16, 0, 16, 8));
         }
         for (int i = 0; i < options.length; i++) {
             int index = i;
-            if (i > 0 || title != null) {
-                View line = new View(this);
+            View line = null;
+            if (i > 0 || (title != null && !searchable)) {
+                line = new View(this);
                 line.setBackgroundColor(0xff2c2d31);
                 box.addView(line, new LinearLayout.LayoutParams(F, 1));
             }
@@ -601,9 +613,37 @@ abstract class Ui extends Activity {
                 picked.accept(index);
             });
             box.addView(r);
+            rows.add(new View[] {line, r});
         }
         ScrollView sc = scroll(box);
-        d.prepare(sc, sc, 0xff1d1e22, 0);
+        if (!searchable) {
+            d.prepare(sc, sc, 0xff1d1e22, 0);
+            d.show();
+            return;
+        }
+        EditText q = search;
+        q.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence a, int b, int c, int e) {}
+            public void onTextChanged(CharSequence a, int b, int c, int e) {}
+            public void afterTextChanged(android.text.Editable e) {
+                String f = e.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                boolean first = true;
+                for (int i = 0; i < rows.size(); i++) {
+                    boolean show = f.isEmpty() || options[i].toLowerCase(java.util.Locale.ROOT).contains(f);
+                    View[] v = rows.get(i);
+                    v[1].setVisibility(show ? View.VISIBLE : View.GONE);
+                    if (v[0] != null)
+                        v[0].setVisibility(show && !first ? View.VISIBLE : View.GONE);
+                    if (show)
+                        first = false;
+                }
+                sc.scrollTo(0, 0);
+            }
+        });
+        LinearLayout whole = col();
+        whole.addView(top);
+        whole.addView(sc, weight(F, 0));
+        d.prepare(whole, sc, 0xff1d1e22, (int) (getResources().getDisplayMetrics().heightPixels * 0.8f));
         d.show();
     }
     /**

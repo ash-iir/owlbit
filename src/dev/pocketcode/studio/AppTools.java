@@ -133,7 +133,7 @@ final class AppTools {
         save(arr);
         AutomationReceiver.schedule(app, o);
         boolean auto = android.os.Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(app);
-        return WebAgent.text("Created automation. The user sees it in Settings › Automations.\n" + describe(o)
+        return WebAgent.text("Created automation. The user sees it under Automations at the top of the Home screen.\n" + describe(o)
                 + (auto ? "\nIt starts by itself at that time, even when the app is closed."
                         : "\nNote for the user: right now a run shows a notification they tap to start it. To run fully by "
                                 + "itself while the app is closed, they allow \"Display over other apps\" in Settings › "
