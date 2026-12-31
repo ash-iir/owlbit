@@ -134,6 +134,7 @@ final class Policy {
         }
         // The built-in browser follows the browser policy (Settings › Browser): on unless disabled.
         out.put(rule("browser_*", "*", Browser.enabled() ? "allow" : "deny"));
+        out.put(rule("owlbit_*", "*", "allow")); // the app's own tools
         // Last match wins → emit allow, then ask, then deny (Deny > Ask > Allow).
         List<Rule> user = allRules();
         for (String effect : new String[] {"allow", "ask", "deny"})
@@ -168,6 +169,9 @@ final class Policy {
         String browser = Browser.url(a); // the built-in AI browser (browser_* tools)
         if (browser != null)
             servers.put("browser", new JSONObject().put("type", "remote").put("url", browser).put("enabled", true));
+        String appTools = Browser.appUrl(a); // the app's own tools (owlbit_*)
+        if (appTools != null)
+            servers.put("owlbit", new JSONObject().put("type", "remote").put("url", appTools).put("enabled", true));
         for (Iterator<String> it = src.keys(); it.hasNext();) {
             String name = it.next();
             JSONObject s = src.optJSONObject(name);
@@ -207,7 +211,7 @@ final class Policy {
             }
             boolean enabled = s.has("enabled") ? s.optBoolean("enabled", true) : !s.optBoolean("disabled", false);
             o.put("enabled", enabled);
-            if (!"browser".equals(name)) // the built-in browser keeps its name
+            if (!"browser".equals(name) && !"owlbit".equals(name)) // built-in servers keep their names
                 servers.put(name, o);
         }
         if (servers.length() == 0)

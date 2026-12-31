@@ -53,6 +53,39 @@ final class Browser {
             return null;
         }
     }
+    /** The app's own tools (automations, projects, chats) as the `owlbit_*` MCP server; on even when the browser is off. */
+    static synchronized String appUrl(Context c) {
+        try {
+            startFront(c);
+            AppTools.app = c.getApplicationContext();
+            return "http://127.0.0.1:" + front.getLocalPort() + "/mcp/" + TOKEN + "/app";
+        } catch (Exception e) {
+            return null;
+        }
+    }
+    /**
+     * OpenCode has its own (unused here) browser_* tools named click, fill, press, scroll, back, evaluate,
+     * screenshot, hover…; an MCP tool with the same name is silently dropped, so ours were missing. Offer them
+     * under other names and map them back on call.
+     */
+    static final String[][] RENAME = {{"click", "tap"}, {"fill", "type"}, {"press", "pressKey"}, {"scroll", "scrollPage"},
+            {"back", "goBack"}, {"evaluate", "runScript"}, {"screenshot", "capture"}, {"hover", "hoverOver"},
+            {"select", "choose"}, {"find", "search"}, {"wait", "pause"}, {"navigate", "open"}, {"snapshot", "snap"}};
+    static String shown(String real) {
+        for (String[] r : RENAME) if (r[0].equals(real)) return r[1];
+        return real;
+    }
+    static String real(String shown) {
+        for (String[] r : RENAME) if (r[1].equals(shown)) return r[0];
+        return shown;
+    }
+    static org.json.JSONArray renamed(org.json.JSONArray tools) throws org.json.JSONException {
+        for (int i = 0; i < tools.length(); i++) {
+            org.json.JSONObject t = tools.optJSONObject(i);
+            if (t != null) t.put("name", shown(t.optString("name")));
+        }
+        return tools;
+    }
     static void prewarm(Context c) {
         Thread t = new Thread(() -> url(c), "owl-browser-warm");
         t.setDaemon(true);
@@ -348,7 +381,9 @@ final class Browser {
                 if (p.length < 2 || !p[1].startsWith("/mcp/" + TOKEN)) {
                     r = new Reply();
                     r.code = 404;
-                } else if ("POST".equals(p[0]))
+                } else if ("POST".equals(p[0]) && p[1].startsWith("/mcp/" + TOKEN + "/app"))
+                    r = appPost(new String(body, "UTF-8"), h.get("mcp-session-id"));
+                else if ("POST".equals(p[0]))
                     r = post(new String(body, "UTF-8"), h.get("mcp-session-id"));
                 else if ("DELETE".equals(p[0])) {
                     Session gone = sessions.remove(String.valueOf(h.get("mcp-session-id")));
@@ -485,6 +520,12 @@ final class Browser {
             return r;
         }
         String method = msg.optString("method");
+        if ("tools/call".equals(method) && msg.optJSONObject("params") != null)
+            try {
+                org.json.JSONObject pp = msg.getJSONObject("params");
+                pp.put("name", real(pp.optString("name")));
+            } catch (org.json.JSONException ignored) {
+            }
         if (WebAgent.on())
             return webPost(msg, method, sid);
         Session s = session(sid);
@@ -529,7 +570,7 @@ final class Browser {
                     for (int i = 0; i < all.length(); i++)
                         if (!HIDDEN.contains(all.optJSONObject(i).optString("name")))
                             shown.put(all.get(i));
-                    res.put("tools", shown);
+                    res.put("tools", renamed(shown));
                     res.getJSONArray("tools").put(new org.json.JSONObject(HANDOFF));
                     r.body = o.toString();
                 }
@@ -593,7 +634,7 @@ final class Browser {
                         .put("capabilities", new org.json.JSONObject().put("tools", new org.json.JSONObject()))
                         .put("serverInfo", new org.json.JSONObject().put("name", "owlbit-browser").put("version", "1"));
             else if ("tools/list".equals(method)) {
-                org.json.JSONArray t = WebAgent.tools();
+                org.json.JSONArray t = renamed(WebAgent.tools());
                 t.put(new org.json.JSONObject(HANDOFF));
                 res = new org.json.JSONObject().put("tools", t);
             } else if ("tools/call".equals(method) && p != null) {
@@ -602,6 +643,40 @@ final class Browser {
                 if (args == null)
                     args = new org.json.JSONObject();
                 res = "handoff".equals(name) ? webHandoff(args) : WebAgent.get(app).call(name, args);
+            } else if ("ping".equals(method))
+                res = new org.json.JSONObject();
+            else {
+                r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("error",
+                        new org.json.JSONObject().put("code", -32601).put("message", "Method not found")).toString();
+                return r;
+            }
+            r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("result", res).toString();
+        } catch (Exception e) {
+            r.code = 500;
+        }
+        return r;
+    }
+    private static Reply appPost(String body, String sid) {
+        Reply r = new Reply();
+        r.session = sid != null ? sid : "a" + sessionIds.incrementAndGet() + "-" + Long.toHexString(System.nanoTime());
+        try {
+            org.json.JSONObject msg = new org.json.JSONObject(body);
+            String method = msg.optString("method");
+            if (!msg.has("id")) {
+                r.code = 202;
+                return r;
+            }
+            if (AppTools.app == null) AppTools.app = app;
+            org.json.JSONObject res, p = msg.optJSONObject("params");
+            if ("initialize".equals(method))
+                res = new org.json.JSONObject().put("protocolVersion", p != null ? p.optString("protocolVersion", "2025-06-18") : "2025-06-18")
+                        .put("capabilities", new org.json.JSONObject().put("tools", new org.json.JSONObject()))
+                        .put("serverInfo", new org.json.JSONObject().put("name", "owlbit-app").put("version", "1"));
+            else if ("tools/list".equals(method))
+                res = new org.json.JSONObject().put("tools", AppTools.tools());
+            else if ("tools/call".equals(method) && p != null) {
+                org.json.JSONObject args = p.optJSONObject("arguments");
+                res = AppTools.call(p.optString("name"), args == null ? new org.json.JSONObject() : args);
             } else if ("ping".equals(method))
                 res = new org.json.JSONObject();
             else {
@@ -832,8 +907,9 @@ final class Browser {
             + "needs JavaScript or interaction (search boxes, forms, sign-ups, dashboards, multi-step pages); plain "
             + "reading of a known URL can still use webfetch. It works on text: `browser_markdown` / `browser_tree` "
             + "(pass `url` to open and read in one call), `browser_interactiveElements` lists clickable and fillable "
-            + "elements with node ids, then `browser_click` / `browser_fill` / `browser_press` / `browser_selectOption` "
-            + "act on them. After an action, read again only what you need.\n"
+            + "elements with node ids, then `browser_tap` (click) / `browser_type` (fill) / `browser_pressKey` / "
+            + "`browser_selectOption` act on them; `browser_scrollPage`, `browser_goBack`, `browser_runScript` (JavaScript) "
+            + "and `browser_capture` (screenshot) exist too. After an action, read again only what you need.\n"
             + "Logins the user made are kept between runs, in the browser and as a Netscape cookie file at "
             + "{COOKIES} for `curl -b`. Prefer the "
             + "lightest way that works: an API or plain HTTP request with those cookies, then browser_* tools. Some "
@@ -844,5 +920,11 @@ final class Browser {
             + "approval, or the user asked to see the page) call `browser_handoff` with the page `url` and a short "
             + "`reason` in the user's language. The page opens inside this app and the tool returns when they tap "
             + "Done, with their login copied into your browser; check the result and continue. Don't open such pages "
-            + "with xdg-open, don't ask the user to type \"done\", and never ask for passwords in chat.\n";
+            + "with xdg-open, don't ask the user to type \"done\", and never ask for passwords in chat.\n"
+            + "\n# The app\n\nThe `owlbit_*` tools reach this app itself: `owlbit_automation_create` schedules a prompt "
+            + "(daily/weekly/hourly at a time) that the app runs by itself, even when closed; use it whenever the user wants "
+            + "something done regularly, and never promise recurring work without it. `owlbit_automation_list/update/delete` "
+            + "manage them. `owlbit_projects_list`, `owlbit_project_create`, `owlbit_chats_list`, `owlbit_chat_read` (other "
+            + "conversations, only when the user asks) and `owlbit_chat_move` (e.g. turn this chat into a project) work on "
+            + "the user's projects and chats.\n";
 }

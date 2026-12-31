@@ -2837,12 +2837,14 @@ public final class MainActivity extends Workspace {
             case "goto": return done ? "Opened page" : "Opening page";
             case "markdown": case "tree": case "html": case "links": case "extract": return done ? "Read page" : "Reading page";
             case "interactiveElements": case "findElement": case "detectForms": return done ? "Looked at page" : "Looking at page";
-            case "click": return done ? "Clicked" : "Clicking";
-            case "fill": return done ? "Typed" : "Typing";
-            case "press": return done ? "Pressed a key" : "Pressing a key";
+            case "click": case "tap": return done ? "Clicked" : "Clicking";
+            case "fill": case "type": return done ? "Typed" : "Typing";
+            case "press": case "pressKey": return done ? "Pressed a key" : "Pressing a key";
+            case "runScript": case "evaluate": return done ? "Ran a script on the page" : "Running a script on the page";
+            case "goBack": case "back": return done ? "Went back" : "Going back";
             case "selectOption": case "setChecked": return done ? "Chose an option" : "Choosing an option";
-            case "scroll": return done ? "Scrolled" : "Scrolling";
-            case "screenshot": return done ? "Took a screenshot" : "Taking a screenshot";
+            case "scroll": case "scrollPage": return done ? "Scrolled" : "Scrolling";
+            case "screenshot": case "capture": return done ? "Took a screenshot" : "Taking a screenshot";
             case "handoff": return done ? "You finished on the page" : "Waiting for you on the page";
             case "waitForSelector": case "waitForState": return done ? "Waited for the page" : "Waiting for the page";
             default: return done ? "Used the browser" : "Using the browser";
@@ -4835,6 +4837,13 @@ public final class MainActivity extends Workspace {
             if (chatName.isEmpty())
                 chatName = System.currentTimeMillis() + ".json";
             File f = Project.child(chats(), chatName);
+            // the agent moved this chat to another project (owlbit_chat_move): keep saving it there
+            File moved = new File(chats(), chatName.replace(".json", "") + ".moved");
+            if (moved.isFile()) {
+                String to = new String(readAll(new FileInputStream(moved)), "UTF-8").trim();
+                if (Project.valid(to))
+                    f = Project.child(new File(new File(projects, to), "chats"), chatName);
+            }
             long p = prompted;
             if (p == 0 && f.isFile())
                 p = meta(f).prompted;
