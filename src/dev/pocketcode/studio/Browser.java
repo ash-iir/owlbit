@@ -922,8 +922,10 @@ final class Browser {
             + "Done, with their login copied into your browser; check the result and continue. Don't open such pages "
             + "with xdg-open, don't ask the user to type \"done\", and never ask for passwords in chat.\n"
             + "\n# The app\n\nThe `owlbit_*` tools reach this app itself: `owlbit_automation_create` schedules a prompt "
-            + "(daily/weekly/hourly at a time) that the app runs by itself, even when closed; use it whenever the user wants "
-            + "something done regularly, and never promise recurring work without it. `owlbit_automation_list/update/delete` "
+            + "(daily/weekly/hourly at a time) that the app runs as a new chat at that time; use it whenever the user wants "
+            + "something done regularly, and never promise recurring work without it. When you see that a regular run would help "
+            + "(a daily digest, a weekly check), offer it with the question tool (time and what it does) and create it if the "
+            + "user agrees; after creating, tell them the time and that it shows in Settings › Automations. `owlbit_automation_list/update/delete` "
             + "manage them. `owlbit_projects_list`, `owlbit_project_create`, `owlbit_chats_list`, `owlbit_chat_read` (other "
             + "conversations, only when the user asks) and `owlbit_chat_move` (e.g. turn this chat into a project) work on "
             + "the user's projects and chats.\n";

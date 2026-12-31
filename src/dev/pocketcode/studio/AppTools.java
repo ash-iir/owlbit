@@ -28,7 +28,7 @@ final class AppTools {
         try {
             a.put(tool("automation_create",
                     "Schedule a prompt to run by itself (e.g. 'every day at 08:00 read my email and summarize it'). "
-                            + "The app runs it at that time even when closed and posts the result as a chat. Use this "
+                            + "At that time the app opens and runs it as a new chat (fully by itself when 'Display over other apps' is allowed, otherwise via a notification the user taps). Use this "
                             + "whenever the user asks for something daily/weekly/hourly; never promise recurring work "
                             + "without it. Returns the automation id.",
                     "\"name\":{\"type\":\"string\",\"description\":\"Short title\"},"
@@ -132,7 +132,12 @@ final class AppTools {
         arr.put(o);
         save(arr);
         AutomationReceiver.schedule(app, o);
-        return WebAgent.text("Created automation. The user sees it in Settings › Automations.\n" + describe(o));
+        boolean auto = android.os.Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(app);
+        return WebAgent.text("Created automation. The user sees it in Settings › Automations.\n" + describe(o)
+                + (auto ? "\nIt starts by itself at that time, even when the app is closed."
+                        : "\nNote for the user: right now a run shows a notification they tap to start it. To run fully by "
+                                + "itself while the app is closed, they allow \"Display over other apps\" in Settings › "
+                                + "Automations (Allow button). Tell them this in one line."));
     }
 
     private static JSONObject automationList() {

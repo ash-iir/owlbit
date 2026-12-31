@@ -104,6 +104,23 @@ final class AutomationsScreen {
         top.addView(a.primary("New automation", () -> edit(null)), a.lp(Ui.W, Ui.W));
         page.content.addView(top);
         a.gap(page.content, 20);
+        // Android only lets an app open itself from the background with "Display over other apps"
+        if (android.os.Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(a)) {
+            LinearLayout card = a.card();
+            card.addView(a.settingRow("Run on time when Owlbit is closed",
+                    "Allow \u201cDisplay over other apps\u201d so a scheduled run opens the app and starts by itself. "
+                            + "Without it you get a notification to tap.",
+                    a.chip("Allow", () -> {
+                        try {
+                            a.startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    android.net.Uri.parse("package:" + a.getPackageName())));
+                        } catch (Exception ignored) {
+                        }
+                        page.dialog.dismiss();
+                    })));
+            page.content.addView(card, a.lp(Ui.F, Ui.W));
+            a.gap(page.content, 20);
+        }
         list = a.col();
         page.content.addView(list, a.lp(Ui.F, Ui.W));
         fill();
