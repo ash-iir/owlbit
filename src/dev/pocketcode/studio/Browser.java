@@ -933,6 +933,8 @@ final class Browser {
             + "manage them. For 'tell me when X changes' (a price, stock, a release, a page) offer a watch automation: "
             + "schedule `watch` with `every` (15m..12h), `url` when one page shows it (the app then checks it itself and "
             + "runs you only on a change) and optionally `maxRuns`; it ends itself when a run's reply contains [done]. "
+            + "When the user asks for summaries or morning updates, offer once to set up a daily brief: "
+            + "`owlbit_automation_create` with template `brief` (daily, 08:00 unless they say, prompt '' for the built-in one). "
             + "`owlbit_projects_list`, `owlbit_project_create`, `owlbit_chats_list`, `owlbit_chat_read` (other "
             + "conversations, only when the user asks) and `owlbit_chat_move` (e.g. turn this chat into a project) work on "
             + "the user's projects and chats. To move this conversation into a project yourself: `owlbit_project_create` (if "

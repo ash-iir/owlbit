@@ -36,6 +36,8 @@ final class Onboarding {
     int page = 0;
     static final int PAGES = 5;
     Runnable refresher;
+    /** The last page's optional "Daily brief at 8:00" switch (off by default); applied by Start. */
+    boolean brief;
 
     Onboarding(MainActivity a) {
         this.a = a;
@@ -101,6 +103,12 @@ final class Onboarding {
         go(0);
     }
     void finish() {
+        if (brief && page == PAGES - 1) {
+            try {
+                AutomationTemplates.createBrief(a, "08:00");
+            } catch (Exception ignored) {
+            }
+        }
         Prefs.put(Prefs.ONBOARDED, true);
         showing = null;
         if (d != null && d.isShowing())
@@ -505,6 +513,12 @@ final class Onboarding {
         LinearLayout.LayoutParams sp = a.lp(Ui.W, 40);
         sp.gravity = Gravity.CENTER_HORIZONTAL;
         c.addView(star, sp);
+        // optional: a morning brief automation, made when Start is tapped
+        a.gap(c, 32);
+        LinearLayout card = a.card();
+        card.addView(a.settingRow("Daily brief at 8:00", "A short morning summary of notifications, plans and watches. "
+                + "Change or remove it in Automations.", a.toggle(brief, on -> brief = on)));
+        c.addView(card, a.lp(Ui.F, Ui.W));
         return c;
     }
     static final class StarIcon extends View {

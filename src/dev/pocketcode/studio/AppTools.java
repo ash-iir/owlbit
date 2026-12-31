@@ -23,6 +23,16 @@ final class AppTools {
             + "\"url\":{\"type\":\"string\",\"description\":\"watch (optional): http(s) page the app fetches each interval; the AI runs only when its text changed. Empty string removes it\"},"
             + "\"maxRuns\":{\"type\":\"integer\",\"description\":\"watch (optional): stop after this many AI runs; 0 = no limit\"},";
 
+    /** Schema of the optional template id (automation_create/update); see AutomationTemplates. */
+    private static final String TEMPLATE_PROP =
+            "\"template\":{\"type\":\"string\",\"description\":\"Optional template id: 'brief' (daily brief) or 'weekly' (weekly review); marks it in the app's template list. Empty string removes it\"},";
+
+    /** The template id given in a (lowercase letters, digits, - or _, at most 32), "" for none/invalid. */
+    private static String template(JSONObject a) {
+        String t = a.optString("template", "").trim().toLowerCase(Locale.ROOT);
+        return t.matches("[a-z0-9_-]{1,32}") ? t : "";
+    }
+
     private static JSONObject tool(String name, String desc, String props, String... req) throws JSONException {
         JSONObject schema = new JSONObject("{\"type\":\"object\",\"properties\":{" + props + "}}");
         if (req.length > 0) schema.put("required", new JSONArray(Arrays.asList(req)));
@@ -41,9 +51,14 @@ final class AppTools {
                             + "otherwise). With 'url' the app itself fetches that page each interval and wakes you only "
                             + "when its text changed (cheap: no AI run while it is unchanged); without url each interval "
                             + "is a normal run. A watch stops itself after 'maxRuns' or when a run's reply contains [done]. "
+                            + "When the user asks for summaries, a morning update or a daily digest, offer once to set up a "
+                            + "daily brief and, if they agree, create it with template 'brief' (schedule daily, time default "
+                            + "08:00, prompt '' to use the app's built-in read-only brief, or your own prompt); 'weekly' is the "
+                            + "same for a weekly review (Sunday 18:00). Only one of each: check automation_list first. "
                             + "Returns the automation id.",
                     "\"name\":{\"type\":\"string\",\"description\":\"Short title\"},"
-                            + "\"prompt\":{\"type\":\"string\",\"description\":\"Full instruction the agent gets each run; self-contained\"},"
+                            + "\"prompt\":{\"type\":\"string\",\"description\":\"Full instruction the agent gets each run; self-contained. With template 'brief' or 'weekly' an empty string uses the built-in prompt\"},"
+                            + TEMPLATE_PROP
                             + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"watch\",\"manual\"]},"
                             + WATCH_PROPS
                             + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h, phone's local time (daily/weekly)\"},"
@@ -60,7 +75,7 @@ final class AppTools {
                             + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h\"},\"day\":{\"type\":\"string\",\"description\":\"Weekday, e.g. Monday or Mon\"},"
                             + "\"project\":{\"type\":\"string\",\"description\":\"Existing project, or empty for Conversations\"},"
                             + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"true: runs report into its conversation; false: a new conversation each run\"},"
-                            + "\"enabled\":{\"type\":\"boolean\"}," + NotificationTools.TRIGGER_SCHEMA,
+                            + "\"enabled\":{\"type\":\"boolean\"}," + TEMPLATE_PROP + NotificationTools.TRIGGER_SCHEMA,
                     "id"));
             a.put(tool("automation_delete", "Delete an automation by id.", "\"id\":{\"type\":\"string\"}", "id"));
             a.put(tool("projects_list", "List the user's projects and how many chats each has.", ""));
@@ -175,6 +190,7 @@ final class AppTools {
                         + (o.optLong("lastChecked", 0) > 0 ? " lastChecked " + new java.text.SimpleDateFormat("EEE HH:mm", Locale.ROOT).format(new Date(o.optLong("lastChecked"))) : "")
                         : "") + "]"
                 + (o.optJSONObject("trigger") != null ? "  trigger: " + o.optJSONObject("trigger") : "")
+                + (o.optString("template").isEmpty() ? "" : "  template: " + o.optString("template"))
                 + (o.optBoolean("enabled", true) ? "" : " (paused)")
                 + (next > 0 ? "  next: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(next)) : "")
                 + (last > 0 ? "  last: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(last)) : "  last: never")
@@ -232,6 +248,17 @@ final class AppTools {
 
     private static JSONObject automationCreate(JSONObject a) throws Exception {
         String name = a.optString("name").trim(), prompt = a.optString("prompt").trim(), sch = a.optString("schedule", "daily");
+        String tpl = template(a);
+        boolean digest = AutomationTemplates.BRIEF.equals(tpl) || AutomationTemplates.WEEKLY.equals(tpl);
+        if (digest) {
+            JSONObject have = AutomationTemplates.find(app, tpl);
+            if (have != null)
+                return WebAgent.error("A " + (AutomationTemplates.BRIEF.equals(tpl) ? "daily brief" : "weekly review")
+                        + " already exists; change it with automation_update instead.\n" + describe(have));
+            if (prompt.isEmpty()) prompt = AutomationTemplates.prompt(tpl);
+            if (name.isEmpty()) name = AutomationTemplates.BRIEF.equals(tpl) ? "Daily brief" : "Weekly review";
+            if (!a.has("schedule")) sch = AutomationTemplates.BRIEF.equals(tpl) ? "daily" : "weekly";
+        }
         if (name.isEmpty() || prompt.isEmpty()) return WebAgent.error("name and prompt are required");
         if (!Arrays.asList(SCHEDULES).contains(sch)) return WebAgent.error(SCHEDULE_ERROR);
         String watchError = watchError(a);
@@ -241,6 +268,11 @@ final class AppTools {
         JSONObject o = new JSONObject().put("id", "a" + System.currentTimeMillis()).put("enabled", true).put("name", name)
                 .put("prompt", prompt).put("project", project).put("schedule", sch).put("time", time(a.optString("time")))
                 .put("day", day(a.optString("day"))).put("runsIn", a.has("sameChat") && !a.optBoolean("sameChat") ? "new" : "same");
+        if (digest && a.optString("time").trim().isEmpty())
+            o.put("time", AutomationTemplates.BRIEF.equals(tpl) ? "08:00" : "18:00");
+        if (AutomationTemplates.WEEKLY.equals(tpl) && a.optString("day").trim().isEmpty())
+            o.put("day", Calendar.SUNDAY);
+        if (!tpl.isEmpty()) o.put("template", tpl);
         if (AutomationRun.WATCH.equals(sch) || a.has("every") || a.has("url") || a.has("maxRuns"))
             applyWatch(o, a);
         JSONObject trig = NotificationTools.validTrigger(a.opt("trigger"));
@@ -298,6 +330,7 @@ final class AppTools {
             return WebAgent.error("name and prompt cannot be empty");
         final String runsIn = a.has("sameChat") ? (a.optBoolean("sameChat", true) ? "same" : "new") : null;
         final Boolean enabled = a.has("enabled") ? a.optBoolean("enabled") : null;
+        final String tpl = a.has("template") ? template(a) : null;
         final boolean hasTrig = a.has("trigger");
         final JSONObject trig = hasTrig ? NotificationTools.validTrigger(a.opt("trigger")) : null;
         JSONObject o = AutomationStore.mutate(app, id, x -> {
@@ -315,6 +348,8 @@ final class AppTools {
             }
             if (runsIn != null) x.put("runsIn", runsIn);
             if (enabled != null) x.put("enabled", enabled.booleanValue());
+            if (tpl != null && tpl.isEmpty()) x.remove("template");
+            else if (tpl != null) x.put("template", tpl);
             if ((sch != null && sch.equals(AutomationRun.WATCH)) || a.has("every") || a.has("url") || a.has("maxRuns"))
                 applyWatch(x, a);
             if (hasTrig && trig == null) x.remove("trigger");

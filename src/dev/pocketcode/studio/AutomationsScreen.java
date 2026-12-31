@@ -16,6 +16,10 @@ final class AutomationsScreen {
     final MainActivity a;
     private Ui.Page page;
     private LinearLayout list;
+    /** The "Start from a template" section above the list (rebuilt with it). */
+    private LinearLayout templates;
+    /** Whether the template section is expanded once the user has automations (collapsed by default then). */
+    private boolean templatesOpen;
     /** Redraws whatever shows automations: the list page, or the inline card in a chat. */
     private Runnable refresh = () -> {
         if (list != null)
@@ -118,6 +122,9 @@ final class AutomationsScreen {
             page.content.addView(card, a.lp(Ui.F, Ui.W));
             a.gap(page.content, 20);
         }
+        templatesOpen = all().length() == 0; // opened from empty: keep the templates open after the first save
+        templates = a.col();
+        page.content.addView(templates, a.lp(Ui.F, Ui.W));
         list = a.col();
         page.content.addView(list, a.lp(Ui.F, Ui.W));
         fill();
@@ -126,6 +133,7 @@ final class AutomationsScreen {
     private void fill() {
         list.removeAllViews();
         JSONArray arr = all();
+        fillTemplates(arr.length() > 0);
         if (arr.length() == 0) {
             LinearLayout card = a.card();
             card.addView(a.settingRow("No automations yet",
@@ -140,6 +148,48 @@ final class AutomationsScreen {
             if (i > 0)
                 a.gap(list, 12);
             list.addView(card(o), a.lp(Ui.F, Ui.W));
+        }
+    }
+    /** "Start from a template": always open while there are no automations, collapsible (closed) once there are. */
+    private void fillTemplates(boolean any) {
+        if (templates == null)
+            return;
+        templates.removeAllViews();
+        boolean open = !any || templatesOpen;
+        LinearLayout head = a.row();
+        head.addView(a.sectionTitle("Start from a template"), a.weight(0, Ui.W));
+        if (any) {
+            a.gap(head, 10);
+            head.addView(a.chip(open ? "Hide" : "Show", () -> {
+                templatesOpen = !templatesOpen;
+                fillTemplates(true);
+            }));
+        }
+        templates.addView(head, a.lp(Ui.F, Ui.W));
+        a.gap(templates, 10);
+        if (open) {
+            LinearLayout card = a.card();
+            for (int i = 0; i < AutomationTemplates.ROWS.length; i++) {
+                final String[] t = AutomationTemplates.ROWS[i];
+                if (i > 0)
+                    a.divider(card);
+                // brief and weekly are one-per-user: an existing one opens instead of making a second
+                final JSONObject have = AutomationTemplates.WATCH.equals(t[0]) ? null : AutomationTemplates.find(a, t[0]);
+                Runnable go = () -> {
+                    JSONObject cur = have == null ? null : AutomationStore.find(a, have.optString("id"));
+                    if (cur != null)
+                        edit(cur);
+                    else
+                        edit(null, AutomationTemplates.preset(t[0], null), AutomationTemplates.WATCH.equals(t[0]));
+                };
+                LinearLayout r = a.settingRow(t[1], t[2], have != null ? a.chip("Open", go) : a.primary("Set up", go));
+                a.press(r, 0, 12, 0, go);
+                card.addView(r);
+            }
+            templates.addView(card, a.lp(Ui.F, Ui.W));
+            a.gap(templates, 20);
+        } else {
+            a.gap(templates, 6);
         }
     }
     static String scheduleText(JSONObject o) {
@@ -316,10 +366,18 @@ final class AutomationsScreen {
         return parent;
     }
     void edit(JSONObject existing) {
+        edit(existing, null, false);
+    }
+    /**
+     * The editor. With existing null, {@code preset} (a template, see AutomationTemplates) fills a new automation
+     * the user adjusts and saves; {@code focusUrl} puts the cursor in the watch schedule's page field.
+     */
+    void edit(JSONObject existing, JSONObject preset, boolean focusUrl) {
         final JSONObject o;
         try {
-            o = existing == null ? new JSONObject().put("id", "a" + System.currentTimeMillis()).put("enabled", true)
-                                 : new JSONObject(existing.toString());
+            o = existing != null ? new JSONObject(existing.toString())
+                : preset != null ? new JSONObject(preset.toString()).put("id", "a" + System.currentTimeMillis())
+                : new JSONObject().put("id", "a" + System.currentTimeMillis()).put("enabled", true);
         } catch (JSONException e) {
             return;
         }
@@ -470,6 +528,8 @@ final class AutomationsScreen {
         }));
         c.addView(bar, a.lp(Ui.F, Ui.W));
         pg.dialog.show();
+        if (focusUrl && existing == null && AutomationRun.WATCH.equals(schedule[0]))
+            a.focus(watch.url);
     }
     // ------------------------------------------------------------- watch schedule (self-contained editor block)
     /** The editor rows of a "watch" schedule: check interval and optional page URL (AutomationRun). */
