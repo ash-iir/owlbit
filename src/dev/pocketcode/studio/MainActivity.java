@@ -98,6 +98,8 @@ public final class MainActivity extends Workspace {
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
         if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once
             prefs.edit().putString(Prefs.QUEUE, "steer").putBoolean("ag.queue.v18", true).apply();
+        if (!prefs.getBoolean("ag.queue.v19", false)) // owner 0.9.64: Steer is the default; move installs over once more
+            prefs.edit().putString(Prefs.QUEUE, "steer").putBoolean("ag.queue.v19", true).apply();
         try {
             AutomationReceiver.scheduleAll(this);
         } catch (Exception ignored) {
@@ -5446,6 +5448,10 @@ public final class MainActivity extends Workspace {
         d.show();
     }
     /** Removes github.com cookies from the app's browser (the next report asks for sign-in again). */
+    boolean githubSignedIn() {
+        String c = android.webkit.CookieManager.getInstance().getCookie("https://github.com");
+        return c != null && c.contains("logged_in=yes");
+    }
     boolean githubSignOut() {
         android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
         for (String u : new String[] {"https://github.com", "https://www.github.com", "https://api.github.com",

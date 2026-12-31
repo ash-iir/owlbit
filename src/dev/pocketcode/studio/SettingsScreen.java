@@ -167,9 +167,36 @@ final class SettingsScreen {
         rep[0] = a.chip("Report", () -> a.reportError("Manual report from Settings", rep[0]));
         card.addView(a.settingRow("Report a problem", "Send logs to Owlbit's GitHub issues.", rep[0]));
         a.divider(card);
+        // shows the real state each time: signed in → Sign out, signed out → Sign in
         TextView[] out = {null};
-        out[0] = a.chip("Sign out", () -> out[0].setText(a.githubSignOut() ? "Signed out" : "Try again"));
-        card.addView(a.settingRow("GitHub sign-in", "Sign the app's browser out of GitHub.", out[0]));
+        TextView[] desc = {null};
+        LinearLayout gh = a.settingRow("GitHub", "", null);
+        Runnable[] paint = {null};
+        paint[0] = () -> {
+            boolean in = a.githubSignedIn();
+            out[0].setText(in ? "Sign out" : "Sign in");
+            if (desc[0] != null) desc[0].setText(in ? "Signed in. Reports send from your account." : "Not signed in. Reports ask you to sign in once.");
+        };
+        out[0] = a.chip("", () -> {
+            if (a.githubSignedIn()) {
+                a.githubSignOut();
+                paint[0].run();
+            } else
+                a.handoffPage("https://github.com/login", "Sign in to GitHub", (web, u) -> {
+                    android.net.Uri p = android.net.Uri.parse(u);
+                    String path = p.getPath() == null ? "" : p.getPath();
+                    return "github.com".equals(p.getHost()) && !path.startsWith("/login") && !path.startsWith("/session")
+                            && a.githubSignedIn();
+                }).thenAccept(x -> a.runOnUiThread(paint[0]));
+        });
+        LinearLayout ghText = (LinearLayout) gh.getChildAt(0);
+        desc[0] = a.label("", a.sp(13), Ui.MUTED);
+        a.gap(ghText, 3);
+        ghText.addView(desc[0]);
+        a.gap(gh, 12);
+        gh.addView(out[0], a.lp(Ui.W, Ui.W));
+        paint[0].run();
+        card.addView(gh);
         a.divider(card);
         card.addView(a.settingRow("Open source notices", "Licenses for the bundled engine and libraries.",
                 a.chip("View", this::licenses)));
@@ -302,12 +329,16 @@ final class SettingsScreen {
         section(c, "Input Box", null);
         LinearLayout input = card(c);
         String q = Prefs.str(Prefs.QUEUE, "steer");
-        input.addView(a.settingRow("Messages while running",
-                "Steer: the agent reads your message in the running turn. Queue: sent after it finishes. Stop: "
-                        + "stops the turn and sends it.",
-                a.segmented(new String[] {"Steer", "Queue", "Stop & Send"},
+        // text on top, the three choices on their own line (side by side squeezed the text into one word a line)
+        LinearLayout qr = a.col();
+        qr.addView(a.settingRow("Messages while running",
+                "Steer: the agent reads your message in the running turn. Queue: sent after it finishes. Stop & Send: "
+                        + "stops the turn and sends it.", null));
+        qr.addView(a.segmented(new String[] {"Steer", "Queue", "Stop & Send"},
                         "now".equals(q) ? 2 : "queue".equals(q) ? 1 : 0,
-                        i -> Prefs.put(Prefs.QUEUE, i == 2 ? "now" : i == 1 ? "queue" : "steer"))));
+                        i -> Prefs.put(Prefs.QUEUE, i == 2 ? "now" : i == 1 ? "queue" : "steer")),
+                a.margin(Ui.W, Ui.W, 12, 0, 12, 12));
+        input.addView(qr);
         a.divider(input);
         input.addView(a.settingRow("Enter to send",
                 "Send messages with the keyboard's Enter key instead of starting a new line.",

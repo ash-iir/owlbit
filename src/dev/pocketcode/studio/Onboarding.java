@@ -459,6 +459,20 @@ final class Onboarding {
         TextView note = a.label("You can change this later in Settings › Permissions, or per conversation.", a.ts(12.5f),
                 Ui.DIM);
         c.addView(note, a.margin(Ui.F, Ui.W, 4, 6, 4, 0));
+        // what a message typed while the agent works does
+        a.gap(c, 22);
+        c.addView(a.label("Messages sent while it works", a.ts(14), Ui.TEXT));
+        String q = Prefs.str(Prefs.QUEUE, "steer");
+        TextView qd = a.label("", a.ts(12.5f), Ui.MUTED);
+        String[] qs = {"The agent reads it in the running turn. Recommended.", "Waits and is sent after the turn finishes.",
+                "Stops the turn and sends it right away."};
+        int qi = "now".equals(q) ? 2 : "queue".equals(q) ? 1 : 0;
+        qd.setText(qs[qi]);
+        c.addView(a.segmented(new String[] {"Steer", "Queue", "Stop & Send"}, qi, i -> {
+            Prefs.put(Prefs.QUEUE, i == 2 ? "now" : i == 1 ? "queue" : "steer");
+            qd.setText(qs[i]);
+        }), a.margin(Ui.W, Ui.W, 0, 10, 0, 0));
+        c.addView(qd, a.margin(Ui.F, Ui.W, 4, 8, 4, 0));
         return c;
     }
 
