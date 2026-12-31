@@ -5398,11 +5398,56 @@ public final class MainActivity extends Workspace {
     /** Sends a failed request's error and logs to Owlbit's GitHub issues from the in-app browser (signed in once). */
     void reportError(String error, TextView chip) {
         if (chip.getTag() != null) return;
+        String model = settings.provider + "/" + settings.model;
+        String endpoint = settings.custom() ? Engine.baseUrl(settings.url) : "";
+        // what to share: asked once per report, the last choices remembered
+        boolean[] share = {prefs.getBoolean("report.url", true), prefs.getBoolean("report.model", true),
+                prefs.getBoolean("report.device", true), prefs.getBoolean("report.logs", true)};
+        LinearLayout c = col();
+        Dialog d = sheet("Send report", c);
+        c.addView(label("Goes to github.com/" + Reporter.REPO + " as a public issue. Keys, tokens and emails are always removed.",
+                ts(13), MUTED));
+        gap(c, 6);
+        if (!endpoint.isEmpty())
+            c.addView(settingRow("Endpoint URL", endpoint, toggle(share[0], v -> share[0] = v)));
+        c.addView(settingRow("Model ID", model, toggle(share[1], v -> share[1] = v)));
+        c.addView(settingRow("Device details", Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE,
+                toggle(share[2], v -> share[2] = v)));
+        c.addView(settingRow("Logs", "Engine errors and recent app log", toggle(share[3], v -> share[3] = v)));
+        gap(c, 12);
+        c.addView(button("Send report", true, () -> {
+            d.dismiss();
+            prefs.edit().putBoolean("report.url", share[0]).putBoolean("report.model", share[1])
+                    .putBoolean("report.device", share[2]).putBoolean("report.logs", share[3]).apply();
+            sendReport(error, chip, model, share[0] ? endpoint : "", share[2], share[3], share[1]);
+        }), lp(F, 48));
+        gap(c, 8);
+        // passkeys only work in a real browser: Chrome opens the filled issue, one tap on Create there
+        c.addView(button("Send with Chrome (passkey)", false, () -> {
+            d.dismiss();
+            prefs.edit().putBoolean("report.url", share[0]).putBoolean("report.model", share[1])
+                    .putBoolean("report.device", share[2]).putBoolean("report.logs", share[3]).apply();
+            new Thread(() -> {
+                String body = Reporter.body(this, error, model, share[0] ? endpoint : "", share[2], share[3], share[1]);
+                String link = Reporter.prefilled(Reporter.title(error), body);
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    } catch (Exception e) {
+                        alert("Couldn\u2019t open a browser", String.valueOf(e.getMessage()));
+                    }
+                });
+            }, "owl-report").start();
+        }), lp(F, 48));
+        d.show();
+    }
+    void sendReport(String error, TextView chip, String model, String endpoint, boolean device, boolean logs,
+            boolean showModel) {
         chip.setTag("busy");
         chip.setText("Preparing…");
-        String model = settings.provider + "/" + settings.model;
         new Thread(() -> {
-            String title = Reporter.title(error), body = Reporter.body(this, error, model);
+            String title = Reporter.title(error),
+                   body = Reporter.body(this, error, model, endpoint, device, logs, showModel);
             String js = Reporter.fillScript(title, body);
             runOnUiThread(() -> {
                 chip.setText("Report");
@@ -6435,6 +6480,8 @@ public final class MainActivity extends Workspace {
             String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
             rows.clear();
             if (q.isEmpty()) {
+                if (!sessionKeys.containsKey("studio"))
+                    rows.add("@custom"); // always first: any OpenAI-compatible server
                 List<String> conn = new ArrayList<>();
                 for (String id : ids)
                     if (sessionKeys.containsKey(id))
@@ -6449,18 +6496,16 @@ public final class MainActivity extends Workspace {
                 for (String id : popular)
                     if (!sessionKeys.containsKey(id))
                         rows.add(id);
-                if (!sessionKeys.containsKey("studio"))
-                    rows.add("@custom");
                 rows.add("#All providers");
                 for (String id : ids)
                     if (!popular.contains(id) && !sessionKeys.containsKey(id))
                         rows.add(id);
             } else {
+                if ("custom endpoint openai compatible local api url".contains(q) || q.startsWith("http"))
+                    rows.add("@custom");
                 for (String id : ids)
                     if (id.contains(q) || engine.catalog.provider(id).name.toLowerCase(Locale.ROOT).contains(q))
                         rows.add(id);
-                if ("custom endpoint openai compatible local".contains(q))
-                    rows.add("@custom");
                 if (rows.isEmpty())
                     rows.add("#No provider matches \u201c" + q + "\u201d");
             }
@@ -6793,15 +6838,84 @@ public final class MainActivity extends Workspace {
     void addCustom() {
         if (customModel.isEmpty())
             return;
-        String path = "studio/" + customModel;
-        enabled.put("studio", Collections.singleton(path));
-        if (!engine.catalog.lookup.containsKey(path)) {
-            Catalog.Model m = engine.catalog.add("studio", customModel);
-            m.query = path.toLowerCase(Locale.ROOT);
+        // the endpoint's own model list (fetched from /models) shows in the picker, plus the one typed by hand
+        LinkedHashSet<String> ids = new LinkedHashSet<>();
+        ids.add(customModel);
+        for (String x : prefs.getString("custom.models", "").split("\n"))
+            if (!x.trim().isEmpty()) ids.add(x.trim());
+        Set<String> paths = new LinkedHashSet<>();
+        for (String id : ids) {
+            String path = "studio/" + id;
+            paths.add(path);
+            if (!engine.catalog.lookup.containsKey(path)) {
+                Catalog.Model m = engine.catalog.add("studio", id);
+                m.query = path.toLowerCase(Locale.ROOT);
+            }
         }
+        enabled.put("studio", paths);
+    }
+    /** GET {base}/models of an OpenAI-compatible server: the model IDs it offers. */
+    void fetchCustomModels(String base, String key, java.util.function.Consumer<List<String>> ok,
+            java.util.function.Consumer<String> err) {
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection h = (java.net.HttpURLConnection) new java.net.URL(Engine.baseUrl(base) + "/models")
+                        .openConnection();
+                h.setConnectTimeout(8000);
+                h.setReadTimeout(15000);
+                h.setRequestProperty("Accept", "application/json");
+                if (!key.isEmpty()) {
+                    h.setRequestProperty("Authorization", "Bearer " + key);
+                    h.setRequestProperty("x-api-key", key);
+                }
+                int code = h.getResponseCode();
+                InputStream in = code < 400 ? h.getInputStream() : h.getErrorStream();
+                String text = in == null ? "" : new String(readAll(in), "UTF-8");
+                if (code >= 400) throw new Exception("HTTP " + code + (text.isEmpty() ? "" : ": " + text.substring(0, Math.min(200, text.length()))));
+                JSONObject o = text.trim().startsWith("[") ? new JSONObject().put("data", new JSONArray(text)) : new JSONObject(text);
+                JSONArray a = o.optJSONArray("data");
+                if (a == null) a = o.optJSONArray("models");
+                List<String> ids = new ArrayList<>();
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    Object x = a.get(i);
+                    String id = x instanceof JSONObject ? ((JSONObject) x).optString("id", ((JSONObject) x).optString("name")) : String.valueOf(x);
+                    if (id.startsWith("models/")) id = id.substring(7);
+                    if (!id.isEmpty() && !id.contains(" ")) ids.add(id);
+                }
+                Collections.sort(ids, String::compareToIgnoreCase);
+                if (ids.isEmpty()) throw new Exception("The endpoint listed no models. Type the model ID instead.");
+                runOnUiThread(() -> ok.accept(ids));
+            } catch (Exception e) {
+                String m = e.getMessage() == null ? e.toString() : e.getMessage();
+                runOnUiThread(() -> err.accept(m));
+            }
+        }, "owl-models").start();
+    }
+    static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] b = new byte[8192];
+        for (int n; (n = in.read(b)) > 0;) o.write(b, 0, n);
+        in.close();
+        return o.toByteArray();
     }
     void configure() {
         configure(settings.provider, settings.model);
+    }
+    /** Fetch the endpoint's models and let the user pick one into the Model ID field (typing by hand still works). */
+    void pickCustom(EditText model, EditText url, EditText key, Runnable then) {
+        String base = url.getText().toString().trim(), secret = key.getText().toString().trim();
+        if (base.isEmpty()) {
+            tip("Enter the base URL first");
+            return;
+        }
+        fetchCustomModels(base, secret, ids -> {
+            prefs.edit().putString("custom.models", String.join("\n", ids)).apply();
+            choose("Models at " + Uri.parse(Engine.baseUrl(base)).getHost(), ids.toArray(new String[0]),
+                    ids.indexOf(model.getText().toString().trim()), i -> {
+                        model.setText(ids.get(i));
+                        if (then != null) then.run();
+                    });
+        }, e -> alert("Couldn\u2019t load models", e + "\nYou can type the model ID yourself."));
     }
     void configure(String provider, String id) {
         boolean custom = provider.equals("studio");
@@ -6865,6 +6979,10 @@ public final class MainActivity extends Workspace {
                 });
                 return;
             }
+            if (name.isEmpty() && !base.isEmpty()) { // no model typed: take it from the endpoint's list
+                pickCustom(model, url, key, () -> loadBtn[0].performClick());
+                return;
+            }
             if (name.isEmpty() || name.contains(" ") || name.startsWith("-") || name.contains("\n")) {
                 tip("Enter the model ID");
                 return;
@@ -6892,6 +7010,8 @@ public final class MainActivity extends Workspace {
         loadBtn[0] = lb;
         c.addView(lb, lp(F, 48));
         gap(c, 7);
+        if (custom)
+            c.addView(item("search", "Fetch models from endpoint", ACCENT, () -> pickCustom(model, url, key, null)));
         c.addView(item("search", "Available models", ACCENT, () -> {
             d.dismiss();
             modelSheet();

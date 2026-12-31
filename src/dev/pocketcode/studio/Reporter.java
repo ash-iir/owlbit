@@ -28,16 +28,47 @@ final class Reporter {
         }
     }
 
+    /** The new-issue link with title and body in it, for Chrome (where passkeys work); GitHub takes about 8 KB. */
+    static String prefilled(String title, String body) {
+        try {
+            String b = body;
+            for (;;) {
+                String u = "https://github.com/" + REPO + "/issues/new?title=" + java.net.URLEncoder.encode(title, "UTF-8")
+                        + "&body=" + java.net.URLEncoder.encode(b, "UTF-8");
+                if (u.length() <= 7500 || b.length() < 200) return u;
+                b = b.substring(0, (int) (b.length() * 0.8)) + "\n…(cut)\n```\n";
+            }
+        } catch (UnsupportedEncodingException e) {
+            return url(title);
+        }
+    }
+
     /** The issue text: what failed, the app and phone, and the last engine and app log lines, secrets removed. */
     static String body(Context c, String error, String model) {
+        return body(c, error, model, "", true, true, true);
+    }
+
+    /** What the user chose to share: the endpoint URL, the model ID, the phone details and the logs. */
+    static String body(Context c, String error, String model, String endpoint, boolean device, boolean logs,
+            boolean showModel) {
         StringBuilder b = new StringBuilder();
         b.append("Reported from inside Owlbit.\n\n### Error\n```\n").append(error == null ? "" : error.trim()).append("\n```\n\n");
         b.append("### App\n");
         b.append("- Owlbit: ").append(version(c)).append('\n');
-        b.append("- Model: ").append(model == null ? "?" : model).append('\n');
-        b.append("- Phone: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-                .append(", Android ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
-        b.append("- ABI: ").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?").append("\n\n");
+        b.append("- Model: ").append(!showModel ? "(not shared)" : model == null ? "?" : model).append('\n');
+        if (endpoint != null && !endpoint.isEmpty()) b.append("- Endpoint: ").append(endpoint).append('\n');
+        if (device) {
+            b.append("- Phone: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                    .append(", Android ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
+            b.append("- ABI: ").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?").append('\n');
+        } else
+            b.append("- Phone: (not shared)\n");
+        b.append('\n');
+        if (!logs) {
+            String s = redact(b.toString()) + "Logs: (not shared)\n";
+            if (!showModel && model != null && !model.isEmpty()) s = s.replace(model, "[model]");
+            return s;
+        }
         File log = new File(c.getFilesDir(), "home/.local/share/opencode/log/opencode.log");
         List<String> engine = tail(log, 4000);
         List<String> errors = new ArrayList<>();
@@ -54,6 +85,11 @@ final class Reporter {
                 .append("\n```\n</details>\n\n");
         b.append("<details><summary>App log</summary>\n\n```\n").append(clip(logcat(), 15000)).append("\n```\n</details>\n");
         String s = redact(b.toString());
+        if (!showModel && model != null && model.contains("/")) {
+            s = s.replace(model, "[model]");
+            s = s.replace(model.substring(model.indexOf('/') + 1), "[model]");
+        }
+        if (!device) s = s.replace(Build.MODEL, "[phone]");
         return s.length() > 60000 ? s.substring(0, 60000) + "\n…(cut)" : s;
     }
 
