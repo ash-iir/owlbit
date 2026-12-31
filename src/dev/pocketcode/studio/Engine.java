@@ -559,6 +559,9 @@ final class Engine {
             via.environment().putAll(pb.environment());
             via.environment().put("OPENCODE_SERVER_PASSWORD", w.pass);
             boolean[] heard = {false};
+            boolean[] progress = {false};
+            List<String> held = new ArrayList<>();
+            boolean[] retried = {false};
             String[] sid = {session};
             boolean[] done = {false};
             busy.clear();
@@ -567,17 +570,42 @@ final class Engine {
                 sink.accept(line);
             });
             try {
-                execute(via, 600, line -> {
-                    if (line.startsWith("{")) {
-                        heard[0] = true;
-                        int i = line.indexOf("\"sessionID\":\"ses_");
-                        if (i >= 0) sid[0] = line.substring(i + 13, line.indexOf('"', i + 13));
-                    }
-                    sink.accept(line);
-                });
+                IOException failed = null;
+                try {
+                    execute(via, 600, line -> {
+                        if (line.startsWith("{")) {
+                            heard[0] = true;
+                            int i = line.indexOf("\"sessionID\":\"ses_");
+                            if (i >= 0) sid[0] = line.substring(i + 13, line.indexOf('"', i + 13));
+                            if (line.contains("\"type\":\"text\"") || line.contains("\"type\":\"tool")
+                                    || line.contains("\"type\":\"reasoning\"") || line.contains("\"type\":\"step"))
+                                progress[0] = true;
+                        }
+                        // the warm server itself failed (HTTP 5xx to the CLI): hold it back, retried below
+                        if (!progress[0] && line.contains("UnexpectedStatus")) {
+                            held.add(line);
+                            return;
+                        }
+                        sink.accept(line);
+                    });
+                } catch (IOException e) {
+                    failed = e;
+                }
+                if (!held.isEmpty() && !progress[0] && !cancelled) {
+                    // a broken warm server (old engine after an update, bad state): replace it and run standalone
+                    android.util.Log.w("Owlbit", "warm server failed (" + held.get(0) + "); server said: " + w.tail());
+                    drop(w);
+                    retried[0] = true;
+                    execute(pb, 600, sink);
+                    return;
+                }
+                for (String l : held)
+                    sink.accept(l);
+                if (failed != null)
+                    throw failed;
             } catch (IOException e) {
                 if (cancelled) { abort(w, pb.directory(), sid[0]); throw e; }
-                if (heard[0] && w.proc.isAlive()) throw e;
+                if (retried[0] || (heard[0] && w.proc.isAlive())) throw e;
                 // the warm server was gone or broken before anything happened: do this one the old way
                 drop(w);
                 execute(pb, 600, sink);
@@ -668,6 +696,12 @@ final class Engine {
         String pass, key;
         volatile long used;
         final CountDownLatch up = new CountDownLatch(1);
+        final ArrayDeque<String> out = new ArrayDeque<>();
+        String tail() {
+            synchronized (out) {
+                return String.join(" | ", out);
+            }
+        }
     }
     private static final Map<String, Warm> WARM = new LinkedHashMap<>();
     private static final ScheduledExecutorService REAPER = Executors.newSingleThreadScheduledExecutor();
@@ -733,6 +767,10 @@ final class Engine {
             Thread t = new Thread(() -> { // drain its output (a full pipe would stall it) and spot "listening"
                 try (BufferedReader in = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"))) {
                     for (String line; (line = in.readLine()) != null;) {
+                        synchronized (w.out) { // last lines, for diagnosing a failing server
+                            w.out.add(line.length() > 300 ? line.substring(0, 300) : line);
+                            while (w.out.size() > 20) w.out.poll();
+                        }
                         if (w.port == 0 && line.contains("listening on")) {
                             w.port = port;
                             touch(w, dir); // load the project now, not on the first message
