@@ -178,25 +178,30 @@ final class CoModels {
         String lv = selected ? selLevel : a.prefs.getString("effort/" + m.full, a.defaultEffort(m));
         if (!levels.contains(lv))
             lv = a.defaultEffort(m);
+        // Fixed slots so every row lines up: [training mark] [Free] [thinking level >]
         if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
-            View tr = a.ag("brain", Ui.YELLOW, 15); // small mark; tap shows OpenCode's statement
+            View tr = a.ag("brain", Ui.YELLOW, 15); // tap shows OpenCode's statement
             tr.setContentDescription(Privacy.label());
             a.press(tr, 0, 14, 0, () -> Privacy.show(a, m));
             r.addView(tr, a.lp(28, 28));
-            a.gap(r, 6);
-        }
-        if (m.free()) {
-            r.addView(a.label("Free", a.ts(11.5f), Ui.DIM));
-            a.gap(r, 10);
-        }
+        } else
+            r.addView(new View(a), a.lp(28, 28));
+        a.gap(r, 4);
+        TextView fr = a.label(m.free() ? "Free" : "", a.ts(11.5f), Ui.DIM);
+        fr.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        r.addView(fr, a.lp(34, 28));
+        a.gap(r, 8);
+        LinearLayout eff = a.row();
+        eff.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         if (!levels.isEmpty()) {
-            r.addView(a.label(MainActivity.effortLabel(lv), a.ts(12.5f), Ui.MUTED));
-            a.gap(r, 2);
+            eff.addView(a.label(MainActivity.effortLabel(lv), a.ts(12.5f), Ui.MUTED));
+            a.gap(eff, 2);
             View ch = a.ag("chevron", Ui.MUTED, 16);
             ch.setRotation(-90);
-            r.addView(ch, a.lp(18, 28));
+            eff.addView(ch, a.lp(18, 28));
         } else if (selected)
-            r.addView(a.ag("check", Ui.TEXT, 16), a.lp(20, 28));
+            eff.addView(a.ag("check", Ui.TEXT, 16), a.lp(20, 28));
+        r.addView(eff, a.lp(86, 28));
         item.addView(r, a.lp(Ui.F, 38));
         LinearLayout pills = a.row();
         pills.setPadding(a.dp(10), a.dp(2), a.dp(10), a.dp(10));

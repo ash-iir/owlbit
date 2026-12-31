@@ -5572,28 +5572,35 @@ public final class MainActivity extends Workspace {
                                  : prefs.getString("effort/" + m.full, defaultEffort(m));
             if (!levels.contains(lv))
                 lv = defaultEffort(m);
+            // Fixed slots so every row lines up: [training mark] [Free / limit] [thinking level >]
             if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
-                View tr = ag("brain", YELLOW, 15); // small mark; tap shows OpenCode's statement
+                View tr = ag("brain", YELLOW, 15); // tap shows OpenCode's statement
                 tr.setContentDescription(Privacy.label());
                 press(tr, 0, 14, 0, () -> Privacy.show(this, m));
                 r.addView(tr, lp(28, 28));
-                gap(r, 6);
-            }
-            if (m.free() || Limits.resetAt(m.full) > 0) { // "Limit · back 09:40" while limited, else "Free"
-                TextView lim = label("", ts(11.5f), DIM);
+            } else
+                r.addView(new View(this), lp(28, 28));
+            gap(r, 4);
+            TextView lim = label("", ts(11.5f), DIM); // "Limit · back 09:40" while limited, else "Free"
+            lim.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            lim.setMinWidth(dp(34));
+            if (m.free() || Limits.resetAt(m.full) > 0) {
                 paintLimit(lim, m.full);
                 limitLabels.put(m.full, lim);
-                r.addView(lim);
-                gap(r, 10);
             }
+            r.addView(lim, lp(W, 28));
+            gap(r, 8);
+            LinearLayout eff = row();
+            eff.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
             if (!levels.isEmpty()) {
-                r.addView(label(effortLabel(lv), ts(12.5f), MUTED));
-                gap(r, 2);
+                eff.addView(label(effortLabel(lv), ts(12.5f), MUTED));
+                gap(eff, 2);
                 View ch = ag("chevron", MUTED, 16);
                 ch.setRotation(-90);
-                r.addView(ch, lp(18, 28));
+                eff.addView(ch, lp(18, 28));
             } else if (selected)
-                r.addView(ag("check", TEXT, 16), lp(20, 28));
+                eff.addView(ag("check", TEXT, 16), lp(20, 28));
+            r.addView(eff, lp(86, 28));
             item.addView(r, lp(F, 38));
             LinearLayout pills = row();
             pills.setPadding(dp(10), dp(2), dp(10), dp(10));
