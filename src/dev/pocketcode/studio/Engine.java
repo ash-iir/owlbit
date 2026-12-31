@@ -544,6 +544,8 @@ final class Engine {
             via.environment().put("OPENCODE_SERVER_PASSWORD", w.pass);
             boolean[] heard = {false};
             String[] sid = {session};
+            boolean[] done = {false};
+            java.net.HttpURLConnection[] feed = watch(w, pb.directory(), sid, done, sink);
             try {
                 execute(via, 300, line -> {
                     if (line.startsWith("{")) {
@@ -559,10 +561,82 @@ final class Engine {
                 // the warm server was gone or broken before anything happened: do this one the old way
                 drop(w);
                 execute(pb, 300, sink);
+            } finally {
+                synchronized (done) {
+                    done[0] = true;
+                    if (feed[0] != null) feed[0].disconnect();
+                }
             }
         } finally {
             approvals = null;
         }
+    }
+
+    /**
+     * Live progress: `run` prints a tool only once it has finished, so a long install looked like nothing was
+     * happening. The server's event stream shows each tool while it runs (with a command's output so far); it is
+     * passed on as {"type":"tool_running","part":{…}}.
+     */
+    private static java.net.HttpURLConnection[] watch(Warm w, File dir, String[] sid, boolean[] done,
+            Consumer<String> sink) {
+        java.net.HttpURLConnection[] hold = {null};
+        Thread t = new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = http(w, "GET", "/api/event?types=session.tool.input.started"
+                        + "&types=session.tool.called&types=session.tool.progress&types=session.tool.success"
+                        + "&types=session.tool.failed", dir);
+                c.setReadTimeout(0);
+                c.setRequestProperty("Accept", "text/event-stream");
+                synchronized (done) {
+                    if (done[0]) return;
+                    hold[0] = c;
+                }
+                Map<String, JSONObject> calls = new HashMap<>();
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                    for (String line; (line = in.readLine()) != null && !done[0];) {
+                        if (!line.startsWith("data:") || !line.contains("session.tool.")) continue;
+                        try {
+                            JSONObject e = new JSONObject(line.substring(5).trim());
+                            String type = e.optString("type");
+                            JSONObject d = e.optJSONObject("data");
+                            if (d == null) continue;
+                            String s = d.optString("sessionID");
+                            if (!s.isEmpty() && sid[0] != null && !sid[0].isEmpty() && !sid[0].equals(s)) continue;
+                            String id = d.optString("id");
+                            if (id.isEmpty()) continue;
+                            if (type.equals("session.tool.success") || type.equals("session.tool.failed")) {
+                                calls.remove(id);
+                                sink.accept(new JSONObject().put("type", "tool_done")
+                                        .put("part", new JSONObject().put("id", id)).toString());
+                                continue;
+                            }
+                            JSONObject part = calls.get(id);
+                            if (part == null) {
+                                part = new JSONObject().put("id", id).put("tool", "tool").put("state", new JSONObject()
+                                        .put("status", "running").put("input", new JSONObject())
+                                        .put("metadata", new JSONObject())
+                                        .put("time", new JSONObject().put("start", e.optLong("created", System.currentTimeMillis()))));
+                                calls.put(id, part);
+                            }
+                            JSONObject st = part.getJSONObject("state");
+                            if (type.equals("session.tool.input.started"))
+                                part.put("tool", d.optString("name", "tool"));
+                            else if (type.equals("session.tool.called") && d.optJSONObject("input") != null)
+                                st.put("input", d.optJSONObject("input"));
+                            else if (type.equals("session.tool.progress") && d.optJSONObject("metadata") != null)
+                                st.put("metadata", d.optJSONObject("metadata"));
+                            if (type.equals("session.tool.input.started")) continue; // shown once its input is known
+                            sink.accept(new JSONObject().put("type", "tool_running").put("part", part).toString());
+                        } catch (JSONException ignored) {
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "owl-live");
+        t.setDaemon(true);
+        t.start();
+        return hold;
     }
 
     // ------------------------------------------------------------------ warm servers

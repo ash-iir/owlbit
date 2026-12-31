@@ -2275,7 +2275,10 @@ public final class MainActivity extends Workspace {
             }
             msgTime = m.optLong("t", 0);
             msgIndex = i;
+            toolT0 = m.optLong("t0", 0);
+            toolT1 = m.optLong("t1", 0);
             bubble(role, m.optString("text"));
+            toolT0 = toolT1 = 0;
         }
         boolean live = running && key(project.root.getName(), chatName).equals(runKey);
         JSONObject lastMsg = messages.length() == 0 ? null : messages.optJSONObject(messages.length() - 1);
@@ -2431,14 +2434,14 @@ public final class MainActivity extends Workspace {
         // queued bubbles stay last (before thinking)
         stream.addView(v, at, p);
     }
-    void toolRow(String value) {
-        if (Prefs.knowledgeWork())
-            return;
+    /** The current "Worked" group (made when the last thing in the chat isn't one). */
+    void ensureGroup(long start) {
         boolean verbose = false; // tool calls are always collapsed by default ("Worked for" group)
         if (group == null || group.getParent() != stream || stream.indexOfChild(group) != lastContentIndex()) {
             group = col();
             groupCount = 0;
-            groupStart = msgTime;
+            groupStart = start > 0 ? start : msgTime;
+            groupEnd = groupStart;
             LinearLayout head = row();
             groupLabel = label("Worked", ts(13.5f), muted());
             head.addView(groupLabel);
@@ -2460,11 +2463,157 @@ public final class MainActivity extends Workspace {
             });
             addToStream(group, margin(F, W, 0, 2, 0, 6));
         }
-        groupCount++;
-        long spent = groupStart > 0 && msgTime > groupStart ? msgTime - groupStart : 0;
+    }
+    void groupLabel() {
+        if (groupLabel == null)
+            return;
+        boolean liveHere = false;
+        for (Object[] l : liveTools.values())
+            if (((View) l[0]).getParent() == groupBody)
+                liveHere = true;
+        if (liveHere) {
+            groupLabel.setText("Working for " + duration(System.currentTimeMillis() - groupStart));
+            return;
+        }
+        long spent = groupEnd > groupStart ? groupEnd - groupStart : 0;
         groupLabel.setText(spent >= 1000 ? "Worked for " + duration(spent)
                                          : "Worked · " + groupCount + (groupCount == 1 ? " step" : " steps"));
+    }
+    void toolRow(String value) {
+        if (Prefs.knowledgeWork())
+            return;
+        ensureGroup(toolT0);
+        groupCount++;
+        if (toolT0 > 0 && toolT0 < groupStart)
+            groupStart = toolT0;
+        long end = toolT1 > 0 ? toolT1 : msgTime;
+        if (end > groupEnd)
+            groupEnd = end;
         groupBody.addView(toolView(value), margin(F, W, 0, 1, 0, 1));
+        groupLabel();
+    }
+
+    // ------------------------------------------------------------------ tools while they run
+    /** part id → {row, output view, clock view, start ms} for tools that are still running. */
+    final Map<String, Object[]> liveTools = new HashMap<>();
+    final Handler ui = new Handler(Looper.getMainLooper());
+    boolean ticking;
+    final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (liveTools.isEmpty()) {
+                ticking = false;
+                return;
+            }
+            long now = System.currentTimeMillis();
+            for (Object[] l : liveTools.values())
+                ((TextView) l[2]).setText(duration(now - (Long) l[3]));
+            groupLabel();
+            ui.postDelayed(this, 1000);
+        }
+    };
+    /** A tool that is still running: shown in the "Working for" group, tap it to watch its output. */
+    void liveTool(String id, String tool, String target, String output, long start) {
+        if (stream == null || Prefs.knowledgeWork() || id.isEmpty() || !key(project.root.getName(), chatName).equals(runKey))
+            return;
+        Object[] l = liveTools.get(id);
+        if (l == null || ((View) l[0]).getParent() == null || ((View) l[0]).getParent().getParent() != group
+                || group.getParent() != stream) {
+            if (l != null && ((View) l[0]).getParent() != null)
+                ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
+            long st = start > 0 ? start : System.currentTimeMillis();
+            ensureGroup(st);
+            if (st < groupStart)
+                groupStart = st;
+            l = runningView(tool, target, st);
+            groupBody.addView((View) l[0], margin(F, W, 0, 1, 0, 1));
+            liveTools.put(id, l);
+            groupLabel();
+            if (!ticking) {
+                ticking = true;
+                ui.postDelayed(ticker, 1000);
+            }
+        }
+        String[] lines = output.replace("\r", "").split("\n");
+        StringBuilder tail = new StringBuilder();
+        for (int i = Math.max(0, lines.length - 14); i < lines.length; i++)
+            tail.append(i > Math.max(0, lines.length - 14) ? "\n" : "").append(lines[i]);
+        String shown = tail.toString().trim().isEmpty() ? "No output yet" : tail.toString();
+        TextView o = (TextView) l[1];
+        if (!shown.contentEquals(o.getText()))
+            o.setText(shown);
+    }
+    /** The finished call replaces its live row. */
+    void doneTool(String id) {
+        Object[] l = liveTools.remove(id);
+        if (l != null && ((View) l[0]).getParent() != null)
+            ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
+    }
+    void clearLive() {
+        for (Object[] l : liveTools.values())
+            if (((View) l[0]).getParent() != null)
+                ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
+        liveTools.clear();
+        ui.removeCallbacks(ticker);
+        ticking = false;
+    }
+    Object[] runningView(String kind, String target, long start) {
+        boolean shell = kind.equals("shell") || kind.equals("bash");
+        String symbol = shell ? "terminal"
+                : kind.equals("read") ? "file"
+                : kind.equals("write") || kind.equals("edit") || kind.equals("patch") ? "edit"
+                : kind.startsWith("web") ? "globe" : "search";
+        String verb = shell ? "Running command"
+                : kind.equals("read") ? "Reading"
+                : kind.equals("write") ? "Creating"
+                : kind.equals("edit") || kind.equals("patch") ? "Editing"
+                : kind.equals("glob") || kind.equals("grep") || kind.equals("list") ? "Searching"
+                : kind.equals("webfetch") ? "Reading page"
+                : kind.equals("websearch") ? "Searching the web" : "Working";
+        if (!shell) {
+            int slash = target.lastIndexOf('/');
+            if (slash >= 0 && slash < target.length() - 1)
+                target = target.substring(slash + 1);
+        }
+        LinearLayout g = col();
+        LinearLayout top = row();
+        top.addView(ag(symbol, LINK, 15), lp(18, 28));
+        gap(top, 8);
+        top.addView(label(verb, ts(13.5f), NAV));
+        if (!target.isEmpty()) {
+            gap(top, 6);
+            TextView cmd = shell ? mono(target, 12, CODE_FG) : label(target, ts(13.5f), muted());
+            if (shell)
+                cmd.setTextSize(ts(12.5f));
+            oneLine(cmd);
+            top.addView(cmd, weight(0, 28));
+        } else
+            spacer(top);
+        gap(top, 6);
+        TextView clock = label(duration(System.currentTimeMillis() - start), ts(12.5f), muted());
+        top.addView(clock);
+        View chev = ag("chevron", DIM, 14);
+        chev.setRotation(-90);
+        top.addView(chev, lp(16, 28));
+        g.addView(top, lp(F, 30));
+        LinearLayout detail = col();
+        detail.setBackground(bg(CODE_BG, 10, LINE));
+        pad(detail, 12, 10);
+        TextView out = mono("No output yet", 12, NAV);
+        out.setTextIsSelectable(true);
+        out.setLineSpacing(dp(3), 1f);
+        detail.addView(out);
+        detail.setVisibility(View.GONE);
+        g.addView(detail, margin(F, W, 26, 3, 0, 4));
+        g.setPadding(dp(6), 0, dp(6), 0);
+        press(g, 0, 10, 0, () -> {
+            boolean expand = detail.getVisibility() != View.VISIBLE;
+            detail.setVisibility(expand ? View.VISIBLE : View.GONE);
+            chev.animate().rotation(expand ? 0 : -90).setDuration(150).setInterpolator(ease).start();
+            if (expand)
+                enter(detail, 0, -3, 160);
+        });
+        return new Object[] {g, out, clock, start};
     }
     /** A thinking model's reasoning ("seconds\ntext"): collapsed "Thought for 4s", tap to read it. */
     View thoughtRow(String value) {
@@ -2505,7 +2654,7 @@ public final class MainActivity extends Workspace {
         });
         return g;
     }
-    long msgTime, groupStart;
+    long msgTime, groupStart, groupEnd, toolT0, toolT1;
     static String duration(long ms) {
         long sec = Math.max(1, ms / 1000);
         if (sec < 60)
@@ -4281,6 +4430,11 @@ public final class MainActivity extends Workspace {
     }
     void append(String role, String text) {
         record(role, text);
+        if (role.equals("tool") && toolT0 > 0)
+            try {
+                messages.getJSONObject(messages.length() - 1).put("t0", toolT0).put("t1", toolT1);
+            } catch (JSONException ignored) {
+            }
         msgTime = System.currentTimeMillis();
         msgIndex = messages.length() - 1;
         if (stream == null || !key(project.root.getName(), chatName).equals(runKey))
@@ -5095,11 +5249,18 @@ public final class MainActivity extends Workspace {
                                     }
                                     String tool = part.optString("tool");
                                     String desc = redact(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
+                                    JSONObject took = state == null ? null : state.optJSONObject("time");
+                                    long t0 = took == null ? 0 : took.optLong("start", 0), t1 = took == null ? 0 : took.optLong("end", 0);
+                                    String partId = part.optString("id");
                                     String brainFile = rawPath.startsWith(brainPath + "/")
                                             ? rawPath.substring(brainPath.length() + 1)
                                             : rawPath.startsWith(brainAlias + "/") ? rawPath.substring(brainAlias.length() + 1) : "";
                                     runOnUiThread(() -> {
+                                        doneTool(partId);
+                                        toolT0 = t0;
+                                        toolT1 = t1;
                                         append("tool", desc);
+                                        toolT0 = toolT1 = 0;
                                         liveProgress = progressLine(tool, desc);
                                         setThinking("Working…");
                                         if (!brainFile.isEmpty() && artifacts != null
@@ -5108,6 +5269,28 @@ public final class MainActivity extends Workspace {
                                             if (it != null && shownArtifacts.add(it.name))
                                                 append("artifact", it.name);
                                         }
+                                    });
+                                } else if ("tool_done".equals(type) && part != null) {
+                                    String pid = part.optString("id");
+                                    runOnUiThread(() -> doneTool(pid));
+                                } else if ("tool_running".equals(type) && part != null) {
+                                    JSONObject st = part.optJSONObject("state");
+                                    JSONObject in = st == null ? null : st.optJSONObject("input");
+                                    String tool = part.optString("tool");
+                                    String target = in == null ? ""
+                                            : in.optString("command", in.optString("filePath", in.optString("path",
+                                                    in.optString("pattern", in.optString("url", in.optString("query", ""))))));
+                                    JSONObject md = st == null ? null : st.optJSONObject("metadata");
+                                    String out = md == null ? "" : md.optString("output", md.optString("stdout", ""));
+                                    if (out.length() > 4000)
+                                        out = out.substring(out.length() - 4000);
+                                    JSONObject tm = st == null ? null : st.optJSONObject("time");
+                                    long start = tm == null ? 0 : tm.optLong("start", 0);
+                                    String pid = part.optString("id"), shownTarget = redact(target), shownOut = redact(out);
+                                    runOnUiThread(() -> {
+                                        liveTool(pid, tool, shownTarget, shownOut, start);
+                                        liveProgress = progressLine(tool, tool + "  " + shownTarget);
+                                        setThinking("Working…");
                                     });
                                 } else if ("error".equals(type) || "retry".equals(type)) {
                                     JSONObject err = event.optJSONObject("error");
@@ -5224,6 +5407,7 @@ public final class MainActivity extends Workspace {
     void finishRun(String problemText, List<String> changes, Map<String, Long> before, Set<String> shownArtifacts,
             String runProject, String runChat) {
         running = false;
+        clearLive();
         clearRun();
         if (VoiceCall.active != null)
             getWindow().getDecorView().post(() -> {
