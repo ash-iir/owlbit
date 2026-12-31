@@ -80,4 +80,5 @@ jobs:
           cp "$APK" "$out"
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --title "Owlbit ${GITHUB_REF_NAME#v}" --generate-notes || true
-          gh release upload "$GITHUB_REF_NAME" "$out" --clobber
+          case "$SUFFIX" in -arm64) for=phones ;; *) for="emulators, Chromebooks" ;; esac
+          gh release upload "$GITHUB_REF_NAME" "$out#$(basename "$out") ($for)" --clobber
