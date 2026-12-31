@@ -19,7 +19,9 @@ final class Browser {
     /** Tools offered to the model (keeps the tool list small; Lightpanda has ~40). */
     static final String TOOLS = "goto,markdown,tree,interactiveElements,findElement,click,fill,press,selectOption,"
             + "setChecked,scroll,hover,waitForSelector,waitForState,evaluate,extract,links,getUrl,detectForms,"
-            + "acceptCookies,screenshot,consoleLogs";
+            + "acceptCookies,screenshot,consoleLogs,getCookies,setCookies";
+    /** Used by the app itself (cookie jar, handoff), not shown to the model. */
+    static final Set<String> HIDDEN = new HashSet<>(Arrays.asList("getCookies", "setCookies"));
 
     static File bin(Context c) {
         return new File(c.getApplicationInfo().nativeLibraryDir, "liblightpanda.so");
@@ -492,6 +494,11 @@ final class Browser {
                 org.json.JSONObject o = new org.json.JSONObject(line);
                 org.json.JSONObject res = o.optJSONObject("result");
                 if (res != null && res.optJSONArray("tools") != null) {
+                    org.json.JSONArray all = res.getJSONArray("tools"), shown = new org.json.JSONArray();
+                    for (int i = 0; i < all.length(); i++)
+                        if (!HIDDEN.contains(all.optJSONObject(i).optString("name")))
+                            shown.put(all.get(i));
+                    res.put("tools", shown);
                     res.getJSONArray("tools").put(new org.json.JSONObject(HANDOFF));
                     r.body = o.toString();
                 }
@@ -507,6 +514,15 @@ final class Browser {
         return r;
     }
 
+    /** The site a host belongs to (accounts.google.com → google.com; keeps co.uk-style endings whole). */
+    static String site(String host) {
+        String[] p = host.split("\\.");
+        if (p.length <= 2)
+            return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        boolean cc = p[p.length - 1].length() == 2 && (p[p.length - 2].length() <= 3);
+        return cc && p.length >= 3 ? p[p.length - 3] + "." + last2 : last2;
+    }
     /** Asked by the handoff tool: shows the page to the user; completes with the final URL, or null when cancelled. */
     interface Shower {
         java.util.concurrent.CompletableFuture<String> show(String url, String reason);
@@ -594,29 +610,50 @@ final class Browser {
                     cm.flush();
                     org.json.JSONArray back = new org.json.JSONArray();
                     Set<String> hosts = new LinkedHashSet<>();
-                    hosts.add(Uri.parse(url).getHost());
-                    hosts.add(Uri.parse(done).getHost());
-                    for (String host : hosts) {
+                    for (String u : new String[] {url, done}) {
+                        String host = Uri.parse(u).getHost();
                         if (host == null)
                             continue;
+                        hosts.add(host);
+                        hosts.add(site(host));
+                        hosts.add("www." + site(host));
+                    }
+                    Set<String> seen = new HashSet<>();
+                    for (String host : hosts) {
                         String raw = cm.getCookie("https://" + host + "/");
                         if (raw == null)
                             continue;
-                        String domain = "." + host.replaceFirst("^www\\.", "");
                         for (String part : raw.split(";")) {
                             int eq = part.indexOf('=');
                             if (eq <= 0)
                                 continue;
-                            back.put(new org.json.JSONObject().put("name", part.substring(0, eq).trim())
-                                    .put("value", part.substring(eq + 1).trim()).put("domain", domain).put("path", "/")
-                                    .put("secure", true));
+                            String name = part.substring(0, eq).trim(), value = part.substring(eq + 1).trim();
+                            // __Host- cookies may not name a domain; the rest are given to the whole site, which
+                            // is where sign-in cookies (Google's SID…) live
+                            boolean hostOnly = name.startsWith("__Host-");
+                            String domain = hostOnly ? host : "." + site(host);
+                            if (!seen.add(name + "|" + domain))
+                                continue;
+                            back.put(new org.json.JSONObject().put("name", name).put("value", value)
+                                    .put("domain", domain).put("path", "/").put("secure", true));
                         }
                     }
-                    if (back.length() > 0)
-                        call(session, "setCookies", new org.json.JSONObject().put("cookies", back));
+                    int copied = 0;
+                    if (back.length() > 0) {
+                        String res = call(session, "setCookies", new org.json.JSONObject().put("cookies", back));
+                        if (!res.toLowerCase(Locale.ROOT).contains("error") && !res.isEmpty())
+                            copied = back.length();
+                        else // one bad cookie can fail the batch: add them one by one
+                            for (int i = 0; i < back.length(); i++) {
+                                String one = call(session, "setCookies", new org.json.JSONObject().put("cookies",
+                                        new org.json.JSONArray().put(back.getJSONObject(i))));
+                                if (!one.isEmpty() && !one.toLowerCase(Locale.ROOT).contains("error"))
+                                    copied++;
+                            }
+                    }
                     call(session, "goto", new org.json.JSONObject().put("url", done));
                     saveJar(session);
-                    text = "The user tapped Done. " + back.length() + " cookies were copied into this browser and it is "
+                    text = "The user tapped Done. " + copied + " cookies were copied into this browser and it is "
                             + "now on " + done + ". Continue the task (read the page again first).";
                 }
             }
