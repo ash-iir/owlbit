@@ -62,7 +62,7 @@ jobs:
         id: v
         run: |
           echo "name=$(grep -o 'versionName="[^"]*"' AndroidManifest.xml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
-          if [ "$OWLBIT_ABI" = x86_64 ]; then echo "apk=build/Owlbit-x86_64.apk" "suffix=-x86_64"; else echo "apk=build/Owlbit.apk" "suffix="; fi | tr ' ' '\n' >> "$GITHUB_OUTPUT"
+          if [ "$OWLBIT_ABI" = x86_64 ]; then echo "apk=build/Owlbit-x86_64.apk" "suffix=-x86_64"; else echo "apk=build/Owlbit.apk" "suffix=-arm64"; fi | tr ' ' '\n' >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -83,11 +83,11 @@ changed. You review it on the bus and keep it, or throw it away.
 
 ## Get started
 
-1. Download the latest **`Owlbit-v*.apk`** from [Releases](https://github.com/ash-iir/owlbit/releases/latest).
+1. Download the latest **`Owlbit-v*-arm64.apk`** from [Releases](https://github.com/ash-iir/owlbit/releases/latest).
 2. Open it on your phone. Android asks once to allow installs from your browser or file manager.
 3. Open Owlbit, pick a model (the free ones need no account) and describe what you want to build.
 
-Owlbit needs Android 10 or newer. Phones use `Owlbit-v*.apk` (ARM64); emulators and Chromebooks use
+Owlbit needs Android 10 or newer. Phones use `Owlbit-v*-arm64.apk`; emulators and Chromebooks use
 `Owlbit-v*-x86_64.apk`. New versions install over old ones as long as both come from this page's releases.
 
 ## Your code stays yours
