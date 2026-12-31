@@ -7,7 +7,7 @@ import java.util.*;
 import org.json.*;
 
 /**
- * Fires scheduled automations (AlarmManager, exact setExactAndAllowWhileIdle when allowed, else inexact). On fire it
+ * Fires scheduled automations (AlarmManager, exact setAlarmClock when allowed, else inexact). On fire it
  * dedupes by due time (lastFireToken), queues the run (AutomationQueue), re-arms the next occurrence and opens
  * MainActivity with extras {@link #EXTRA} = id and {@link #EXTRA_DUE} = due; when the app may not open itself the
  * "Automation due" notification opens it instead. Re-arms everything (with missed-run catch-up) on boot, package
@@ -127,15 +127,34 @@ public final class AutomationReceiver extends BroadcastReceiver {
         if (t <= 0)
             return;
         PendingIntent p = pending(c, id, t, PendingIntent.FLAG_UPDATE_CURRENT);
-        // exact when allowed (USE_EXACT_ALARM / SCHEDULE_EXACT_ALARM): the inexact alarm got a 1 h window on Android 17
-        boolean exact = exactAllowed(c);
-        try {
-            if (exact)
+        arm(c, am, t, p);
+    }
+    /**
+     * Arms one automation alarm. When exact alarms are allowed it uses setAlarmClock: on Android 17 (OnePlus) even
+     * setExactAndAllowWhileIdle got a 1 h window (dumpsys alarm: exactAllowReason=policy_permission, window=+1h),
+     * alarm clocks are never windowed or deferred. Falls back to exact, then inexact.
+     */
+    private static void arm(Context c, AlarmManager am, long t, PendingIntent p) {
+        if (exactAllowed(c)) {
+            try {
+                Intent show = new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                PendingIntent sp = PendingIntent.getActivity(c, "owlbit:alarm-show".hashCode(), show,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                am.setAlarmClock(new AlarmManager.AlarmClockInfo(t, sp), p);
+                return;
+            } catch (Exception e) {
+                // fall through
+            }
+            try {
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
-            else
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
-        } catch (SecurityException e) {
+                return;
+            } catch (Exception e) {
+                // fall through
+            }
+        }
+        try {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, p);
+        } catch (Exception ignored) {
         }
     }
     /** True when exact alarms are allowed (Android 12+: Settings › Alarms & reminders, or USE_EXACT_ALARM where honoured). */
@@ -195,15 +214,7 @@ public final class AutomationReceiver extends BroadcastReceiver {
         if (am == null || id == null || id.isEmpty() || at <= 0)
             return;
         PendingIntent p = oneOff(c, id, at, PendingIntent.FLAG_UPDATE_CURRENT);
-        boolean exact = exactAllowed(c);
-        try {
-            if (exact)
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
-            else
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
-        } catch (SecurityException e) {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
-        }
+        arm(c, am, at, p);
     }
     /**
      * Re-arms every automation (MainActivity.onCreate, boot, package replaced, time/zone change). First queues a
