@@ -59,6 +59,22 @@ final class AppTools {
                     "\"project\":{\"type\":\"string\",\"description\":\"Project it is in now\"},\"id\":{\"type\":\"string\"},"
                             + "\"to\":{\"type\":\"string\",\"description\":\"Target project\"}",
                     "project", "id", "to"));
+            a.put(tool("chat_rename", "Rename a conversation (the current one too). Its id is the file name without .json; "
+                            + "the current chat's id is your brain folder name.",
+                    "\"project\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"}",
+                    "project", "id", "title"));
+            a.put(tool("chat_delete", "Delete a conversation and its artifacts. Only when the user asked for it and confirmed "
+                            + "with the question tool; never the conversation you are running in.",
+                    "\"project\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"}", "project", "id"));
+            a.put(tool("models_list", "List the models the user can pick (id provider/model, name, Free/Ready), and the current one.",
+                    "\"query\":{\"type\":\"string\",\"description\":\"Filter by words in id or name\"}"));
+            a.put(tool("model_set", "Switch the app's model (only when the user asks). Takes effect from the next message.",
+                    "\"model\":{\"type\":\"string\",\"description\":\"provider/model id from models_list, or its name\"}",
+                    "model"));
+            a.put(tool("settings_get", "Show app settings you may change, with current values and allowed values.", ""));
+            a.put(tool("settings_set", "Change one app setting (only when the user asks). Keys and values from settings_get. "
+                            + "Permission presets (Review/Auto/Yolo) and rules are not changeable here.",
+                    "\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}", "key", "value"));
         } catch (JSONException ignored) {
         }
         return a;
@@ -76,6 +92,12 @@ final class AppTools {
             case "chats_list": return chatsList(a.optString("project").trim(), a.optString("query").trim().toLowerCase(Locale.ROOT));
             case "chat_read": return chatRead(a.optString("project").trim(), a.optString("id").trim(), a.optInt("maxChars", 20000));
             case "chat_move": return chatMove(a.optString("project").trim(), a.optString("id").trim(), a.optString("to").trim());
+            case "chat_rename": return chatRename(a.optString("project").trim(), a.optString("id").trim(), a.optString("title").trim());
+            case "chat_delete": return chatDelete(a.optString("project").trim(), a.optString("id").trim());
+            case "models_list": return modelsList(a.optString("query").trim().toLowerCase(Locale.ROOT));
+            case "model_set": return modelSet(a.optString("model").trim());
+            case "settings_get": return settingsGet();
+            case "settings_set": return settingsSet(a.optString("key").trim(), a.optString("value").trim());
             default: return WebAgent.error("Unknown tool " + name);
             }
         } catch (Exception e) {
@@ -133,11 +155,11 @@ final class AppTools {
         save(arr);
         AutomationReceiver.schedule(app, o);
         boolean auto = android.os.Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(app);
-        return WebAgent.text("Created automation. The user sees it under Automations at the top of the Home screen.\n" + describe(o)
+        return WebAgent.text("Created automation. The chat shows it as a card the user can tap to edit, pause or delete (also under Automations on the Home screen); confirm in one short line, no need to repeat every detail.\n" + describe(o)
                 + (auto ? "\nIt starts by itself at that time, even when the app is closed."
                         : "\nNote for the user: right now a run shows a notification they tap to start it. To run fully by "
-                                + "itself while the app is closed, they allow \"Display over other apps\" in Settings › "
-                                + "Automations (Allow button). Tell them this in one line."));
+                                + "itself while the app is closed, they allow \"Display over other apps\" (Allow button "
+                                + "in Automations on the Home screen). Tell them this in one line."));
     }
 
     private static JSONObject automationList() {
@@ -283,5 +305,129 @@ final class AppTools {
         }
         return WebAgent.text("Moved chat " + base + " to project " + to + ". The user finds it under that project; if this is "
                 + "the chat you are in, finish your reply normally.");
+    }
+
+    // ------------------------------------------------------------------ chats: rename / delete
+    /** Runs on the UI thread with the open window, when there is one (null otherwise). */
+    private static <T> T ui(java.util.function.Function<MainActivity, T> f) throws Exception {
+        MainActivity m = MainActivity.live;
+        if (m == null || m.isFinishing() || m.isDestroyed()) return null;
+        return WebAgent.onMain(() -> f.apply(m), 10_000);
+    }
+
+    private static JSONObject chatRename(String project, String id, String title) throws Exception {
+        if (title.isEmpty()) return WebAgent.error("title is required");
+        File f = chatFile(project, id);
+        Boolean done = ui(m -> {
+            m.updateChat(f, "title", title);
+            return true;
+        });
+        if (done == null) {
+            JSONObject o = new JSONObject(Project.read(f));
+            o.put("title", title);
+            Project.write(f, o.toString());
+        }
+        return WebAgent.text("Renamed to \u201c" + title + "\u201d");
+    }
+
+    private static JSONObject chatDelete(String project, String id) throws Exception {
+        File f = chatFile(project, id);
+        String proj = f.getParentFile().getParentFile().getName(), file = f.getName();
+        String run = ui(m -> m.runKey);
+        if (run != null && run.equals(MainActivity.key(proj, file)) && ui(m -> m.running) == Boolean.TRUE)
+            return WebAgent.error("That is the conversation you are running in; it can't delete itself.");
+        Boolean done = ui(m -> {
+            m.deleteChat(proj, file);
+            return true;
+        });
+        if (done == null) {
+            f.delete();
+            Project.erase(Artifacts.brain(f.getParentFile(), file));
+        }
+        return WebAgent.text("Deleted conversation " + id);
+    }
+
+    // ------------------------------------------------------------------ models
+    private static JSONObject modelsList(String q) throws Exception {
+        String out = ui(m -> {
+            if (m.engine == null || m.engine.catalog.all.isEmpty()) return "Model list is not ready yet; try again in a moment.";
+            StringBuilder b = new StringBuilder("Current: " + m.settings.provider + "/" + m.settings.model + "\n");
+            int n = 0;
+            for (Catalog.Model x : m.engine.catalog.all) {
+                if (!m.allowed(x.full) || (!q.isEmpty() && !(x.full + " " + x.name).toLowerCase(Locale.ROOT).contains(q))) continue;
+                if (n++ >= 150) {
+                    b.append("\u2026 more; filter with query\n");
+                    break;
+                }
+                b.append(x.full).append("  ").append(x.name).append("  ").append(x.badge()).append('\n');
+            }
+            return n == 0 ? b + "(no match)" : b.toString().trim();
+        });
+        return out == null ? WebAgent.error("Open the app to list models.") : WebAgent.text(out);
+    }
+
+    private static JSONObject modelSet(String want) throws Exception {
+        String w = want.toLowerCase(Locale.ROOT);
+        String out = ui(m -> {
+            if (m.engine == null || m.engine.catalog.all.isEmpty()) return "!Model list is not ready yet.";
+            Catalog.Model hit = m.engine.catalog.lookup.get(want);
+            if (hit == null)
+                for (Catalog.Model x : m.engine.catalog.all)
+                    if (m.allowed(x.full) && (x.name.equalsIgnoreCase(want) || x.id.equalsIgnoreCase(want))) {
+                        hit = x;
+                        break;
+                    }
+            if (hit == null || !m.allowed(hit.full)) return "!No usable model \u201c" + want + "\u201d. Use models_list.";
+            m.selectModel(hit, m.prefs.getString("effort/" + hit.full, ""));
+            return "Model set to " + hit.name + " (" + hit.full + "). It is used from the next message.";
+        });
+        if (out == null) return WebAgent.error("Open the app to change the model.");
+        return out.startsWith("!") ? WebAgent.error(out.substring(1)) : WebAgent.text(out);
+    }
+
+    // ------------------------------------------------------------------ settings (safe subset)
+    /** key, pref, allowed values (first = default), description. Never permissions/rules/keys. */
+    private static final String[][] SETTINGS = {
+        {"mode", Prefs.MODE, "planning|fast", "Conversation mode: planning (plans first) or fast (acts directly)"},
+        {"messagesWhileRunning", Prefs.QUEUE, "steer|queue|now", "What a message sent while the agent works does"},
+        {"notifications", Prefs.NOTIFY, "true|false", "Notify when a run finishes"},
+        {"sound", Prefs.SOUND, "false|true", "Sound when a run finishes"},
+        {"keepScreenOn", Prefs.PREVENT_SLEEP, "false|true", "Keep the screen on while the agent runs"},
+        {"fontSize", Prefs.FONT_SIZE, "14|12|16", "Chat text size"},
+        {"steps", Prefs.STEPS, "default|verbose", "How much of the agent's steps the chat shows"},
+        {"openLinks", Prefs.OPEN_LINKS, "builtin|external", "Open links in the built-in browser or another app"},
+        {"micButton", Prefs.VOICE, "true|false", "Dictation button in the message box"},
+        {"callButton", Prefs.CALL, "true|false", "Voice call button in the message box"},
+    };
+
+    private static String current(String[] s) {
+        String def = s[2].split("\\|")[0];
+        android.content.SharedPreferences p = AutomationReceiver.prefs(app);
+        Object v = p.getAll().get(s[1]);
+        return v == null ? def : String.valueOf(v);
+    }
+
+    private static JSONObject settingsGet() {
+        StringBuilder b = new StringBuilder();
+        for (String[] s : SETTINGS)
+            b.append(s[0]).append(" = ").append(current(s)).append("   (").append(s[2].replace("|", ", ")).append(")  ").append(s[3]).append('\n');
+        return WebAgent.text(b.toString().trim());
+    }
+
+    private static JSONObject settingsSet(String key, String value) throws Exception {
+        for (String[] s : SETTINGS) {
+            if (!s[0].equalsIgnoreCase(key)) continue;
+            String v = value.toLowerCase(Locale.ROOT);
+            if (!Arrays.asList(s[2].split("\\|")).contains(v)) return WebAgent.error(key + " must be one of " + s[2].replace("|", ", "));
+            Object val = v.equals("true") || v.equals("false") ? (Object) Boolean.valueOf(v) : s[1].equals(Prefs.FONT_SIZE) ? (Object) Integer.valueOf(v) : v;
+            Prefs.put(s[1], val);
+            ui(m -> {
+                m.refreshChips();
+                m.render();
+                return true;
+            });
+            return WebAgent.text(s[0] + " set to " + v);
+        }
+        return WebAgent.error("Unknown or protected setting " + key + ". Use settings_get.");
     }
 }

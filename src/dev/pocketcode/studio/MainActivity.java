@@ -37,6 +37,8 @@ public final class MainActivity extends Workspace {
     static final String PROCEED = "Proceed with the implementation plan.";
 
     final Engine.Settings settings = new Engine.Settings();
+    /** The open window, for the agent's app tools (AppTools) that act on it. */
+    static volatile MainActivity live;
     Policy policy;
     Artifacts artifacts;
 
@@ -185,6 +187,7 @@ public final class MainActivity extends Workspace {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        live = this;
         Browser.shower = this::handoffPage;
         Browser.showerOwner = this;
         visible = true;
@@ -440,6 +443,8 @@ public final class MainActivity extends Workspace {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        if (live == this)
+            live = null;
         if (Browser.showerOwner == this) { // a newer window may already have taken over
             Browser.shower = null;
             Browser.showerOwner = null;
@@ -2991,6 +2996,10 @@ public final class MainActivity extends Workspace {
         }
         if (role.equals("swarm") || role.equals("co")) {
             addToStream(coCard(text), margin(F, W, 0, 6, 0, 8));
+            return;
+        }
+        if (role.equals("automation")) {
+            addToStream(AutomationsScreen.inline(this, text), margin(F, W, 0, 6, 0, 8));
             return;
         }
         if (role.equals("compact")) {
@@ -6145,6 +6154,14 @@ public final class MainActivity extends Workspace {
                                     }
                                     String tool = part.optString("tool");
                                     String desc = redact(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
+                                    // the agent made or changed an automation: show it as an editable card in the chat
+                                    String autoId = "";
+                                    if (error.isEmpty() && state != null && tool.matches("owlbit_automation_(create|update)")) {
+                                        Matcher am = Pattern.compile("(?m)^(a\\d{9,})\\s").matcher(state.optString("output", ""));
+                                        if (am.find())
+                                            autoId = am.group(1);
+                                    }
+                                    String shownAuto = autoId;
                                     JSONObject took = state == null ? null : state.optJSONObject("time");
                                     long t0 = took == null ? 0 : took.optLong("start", 0), t1 = took == null ? 0 : took.optLong("end", 0);
                                     String partId = part.optString("id");
@@ -6157,6 +6174,8 @@ public final class MainActivity extends Workspace {
                                         toolT1 = t1;
                                         append("tool", desc);
                                         toolT0 = toolT1 = 0;
+                                        if (!shownAuto.isEmpty())
+                                            append("automation", shownAuto);
                                         liveProgress = progressLine(tool, desc);
                                         setThinking("Working…");
                                         if (!brainFile.isEmpty() && artifacts != null

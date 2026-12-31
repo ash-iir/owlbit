@@ -925,8 +925,11 @@ final class Browser {
             + "(daily/weekly/hourly at a time) that the app runs as a new chat at that time; use it whenever the user wants "
             + "something done regularly, and never promise recurring work without it. When you see that a regular run would help "
             + "(a daily digest, a weekly check), offer it with the question tool (time and what it does) and create it if the "
-            + "user agrees; after creating, tell them the time and that it shows under Automations at the top of the Home screen. `owlbit_automation_list/update/delete` "
+            + "user agrees; after creating, confirm in one short line: the chat shows it as a card they can tap to edit. `owlbit_automation_list/update/delete` "
             + "manage them. `owlbit_projects_list`, `owlbit_project_create`, `owlbit_chats_list`, `owlbit_chat_read` (other "
             + "conversations, only when the user asks) and `owlbit_chat_move` (e.g. turn this chat into a project) work on "
-            + "the user's projects and chats.\n";
+            + "the user's projects and chats. To move this conversation into a project yourself: `owlbit_project_create` (if "
+            + "needed), then `owlbit_chat_move` with your own id (your brain folder name). `owlbit_chat_rename` names a chat, "
+            + "`owlbit_chat_delete` deletes one (only after the user confirms). `owlbit_models_list` / `owlbit_model_set` switch "
+            + "the model and `owlbit_settings_get` / `owlbit_settings_set` change app settings, only when the user asks.\n";
 }

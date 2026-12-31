@@ -16,6 +16,11 @@ final class AutomationsScreen {
     final MainActivity a;
     private Ui.Page page;
     private LinearLayout list;
+    /** Redraws whatever shows automations: the list page, or the inline card in a chat. */
+    private Runnable refresh = () -> {
+        if (list != null)
+            fill();
+    };
     static final String[] SCHEDULES = {"manual", "hourly", "daily", "weekly"};
     static final String[] SCHEDULE_LABELS = {"Manual", "Hourly", "Daily", "Weekly"};
     static final String[] DAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
@@ -210,18 +215,41 @@ final class AutomationsScreen {
             } catch (JSONException ignored) {
             }
             upsert(o);
-            fill();
+            refresh.run();
         }));
         a.gap(actions, 8);
         actions.addView(a.chip("Edit", () -> edit(o)));
         a.gap(actions, 8);
         actions.addView(a.chip("Delete", () -> a.confirm("Delete automation?", o.optString("name"), "Delete", () -> {
             delete(o.optString("id"));
-            fill();
+            refresh.run();
         })));
         hs.addView(actions);
         c.addView(hs);
         return c;
+    }
+
+    /**
+     * The automation as a card inside a chat (shown under the agent's automation_create/update): the same card as the
+     * list page, redrawn in place after Pause/Edit/Delete; a deleted automation leaves a one-line note.
+     */
+    static View inline(MainActivity a, String id) {
+        LinearLayout box = a.col();
+        AutomationsScreen s = new AutomationsScreen(a);
+        s.refresh = () -> {
+            box.removeAllViews();
+            JSONObject o = AutomationReceiver.find(a, id);
+            if (o == null) {
+                LinearLayout c = a.card();
+                a.pad(c, 16, 12);
+                c.addView(a.label("Automation deleted", a.sp(13.5f), Ui.MUTED));
+                box.addView(c, a.lp(Ui.F, Ui.W));
+                return;
+            }
+            box.addView(s.card(o), a.lp(Ui.F, Ui.W));
+        };
+        s.refresh.run();
+        return box;
     }
 
     // ------------------------------------------------------------- editor
@@ -342,8 +370,7 @@ final class AutomationsScreen {
             bar.addView(a.chip("Delete", () -> a.confirm("Delete automation?", o.optString("name"), "Delete", () -> {
                 delete(o.optString("id"));
                 pg.dialog.dismiss();
-                if (list != null)
-                    fill();
+                refresh.run();
             })));
         }
         a.spacer(bar);
@@ -364,9 +391,7 @@ final class AutomationsScreen {
             upsert(o);
             a.hideIme();
             pg.dialog.dismiss();
-            if (list != null)
-                fill();
-            {}
+            refresh.run();
         }));
         c.addView(bar, a.lp(Ui.F, Ui.W));
         pg.dialog.show();
