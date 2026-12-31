@@ -78,7 +78,15 @@ final class Reporter {
                     || (l.contains("level=WARN") && l.contains("error=")) || l.contains("HTTP 4") || l.contains("HTTP 5"))
                 errors.add(l);
         }
-        if (errors.size() > 40) errors = errors.subList(errors.size() - 40, errors.size());
+        // newest first, each distinct error once (the same failure repeats dozens of times)
+        LinkedHashMap<String, String> seen = new LinkedHashMap<>();
+        for (int i = errors.size() - 1; i >= 0 && seen.size() < 15; i--) {
+            String l = errors.get(i);
+            String key = l.replaceAll("timestamp=\\S+|run=\\S+|\\d{4}-\\d{2}-\\d{2}T[0-9:.]+Z", "").trim();
+            key = key.substring(0, Math.min(160, key.length()));
+            if (!seen.containsKey(key)) seen.put(key, l);
+        }
+        errors = new ArrayList<>(seen.values());
         b.append("### Engine errors\n```\n").append(clip(String.join("\n", errors), 12000)).append("\n```\n\n");
         List<String> last = engine.subList(Math.max(0, engine.size() - 120), engine.size());
         b.append("<details><summary>Engine log (last lines)</summary>\n\n```\n").append(clip(String.join("\n", last), 20000))

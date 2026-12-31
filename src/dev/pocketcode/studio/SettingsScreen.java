@@ -153,12 +153,15 @@ final class SettingsScreen {
         a.divider(card);
         card.addView(a.settingRow("Engine", "OpenCode 2.6.6  ·  Bun 1.5.0  ·  ARM64", null));
         a.divider(card);
+        if (!a.online && (a.diagnostic == null || a.diagnostic.isEmpty()))
+            a.boot(); // never started (or still starting): start it now instead of showing a bare failure
+        boolean checking = !a.online && (a.diagnostic == null || a.diagnostic.isEmpty());
         TextView status = a.label(a.online ? "●  Ready" : "●  Unavailable", a.sp(14), a.online ? Ui.BLUE : Ui.RED);
         card.addView(a.settingRow("Engine status",
                 a.online ? "The on-device OpenCode engine is running."
-                         : a.diagnostic == null || a.diagnostic.isEmpty() ? "The engine could not start."
+                         : checking ? "Starting the engine\u2026 reopen Settings in a moment."
                          : MainActivity.firstLine(a.diagnostic),
-                a.online ? status : a.chip("Diagnostics", a::showDiagnostic)));
+                a.online ? status : checking ? null : a.chip("Diagnostics", a::showDiagnostic)));
         a.divider(card);
         TextView[] rep = {null};
         rep[0] = a.chip("Report", () -> a.reportError("Manual report from Settings", rep[0]));

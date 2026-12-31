@@ -287,9 +287,12 @@ public final class MainActivity extends Workspace {
             tip("Automation unavailable");
         }
     }
+    boolean booting;
     void boot() {
-        if (busy)
+        // job() queues behind a running job; returning here when busy left the engine never started
+        if (booting)
             return;
+        booting = true;
         job("Starting OpenCode", false,
                 ()
                         -> {
@@ -313,6 +316,7 @@ public final class MainActivity extends Workspace {
                     }
                 },
                 () -> {
+                    booting = false;
                     if (online && !allowed(settings.id()))
                         selectDefault();
                     if (!online)
@@ -6160,6 +6164,10 @@ public final class MainActivity extends Workspace {
                             try {
                                 engine.ask(project, settings, askPrompt, askSession, readOnly, policy, brain,
                                         this::permission, sink);
+                                if (!online) { // a run went through: the engine is clearly up
+                                    online = true;
+                                    diagnostic = "";
+                                }
                             } catch (java.io.IOException io) {
                                 if (engine.isCancelled() || !CoMode.quota(message(io)) || attempt >= Engine.RETRY_WAITS.length)
                                     throw io;
