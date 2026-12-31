@@ -18,6 +18,17 @@
   Everything runs on the phone: no laptop, no server, no remote machine.
 </p>
 
+<p align="center">
+  <img src=".github/assets/screens/demo.gif" width="260" alt="Owlbit writing and running a Python script on a phone">
+  &nbsp;
+  <img src=".github/assets/screens/chat.png" width="200" alt="Chat with the agent's result">
+  &nbsp;
+  <img src=".github/assets/screens/review.png" width="200" alt="Review changed files">
+  &nbsp;
+  <img src=".github/assets/screens/plugins.png" width="200" alt="Plugins">
+</p>
+<p align="center"><sub>Real recording on a phone: Owlbit installs Python, writes the script and runs it. Sped up while it works.</sub></p>
+
 <br>
 
 ## Why Owlbit
