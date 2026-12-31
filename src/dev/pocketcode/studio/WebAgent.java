@@ -56,6 +56,10 @@ final class WebAgent {
         this.c = c;
     }
 
+    /** WebView's user agent without the embedded-browser marks; used by the agent and the handoff page alike. */
+    static String ua(String base) {
+        return base.replace("; wv", "").replaceAll(" Version/\\d+(\\.\\d+)*", "");
+    }
     static <T> T onMain(Callable<T> f, long ms) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper())
             return f.call();
@@ -80,7 +84,7 @@ final class WebAgent {
             s.setJavaScriptCanOpenWindowsAutomatically(false);
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
             // look like Chrome, not an embedded WebView (some sign-in pages refuse "; wv")
-            s.setUserAgentString(s.getUserAgentString().replace("; wv", "").replaceAll(" Version/\\d+(\\.\\d+)*", ""));
+            s.setUserAgentString(ua(s.getUserAgentString()));
             CookieManager.getInstance().setAcceptCookie(true);
             CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
             web.setWebViewClient(new WebViewClient() {

@@ -87,12 +87,12 @@ public final class MainActivity extends Workspace {
         Limits.migrate();
         Browser.prewarm(this);
         android.content.SharedPreferences fixes = getSharedPreferences("studio", MODE_PRIVATE);
-        if (!fixes.getBoolean("web.cookieFix1", false)) { // 0.9.52 copied duplicate cookies into the page view
+        if (!fixes.getBoolean("web.cookieFix2", false)) { // 0.9.52 copied duplicate cookies into the page view
             try {
                 android.webkit.CookieManager.getInstance().removeAllCookies(null);
             } catch (Throwable ignored) {
             }
-            fixes.edit().putBoolean("web.cookieFix1", true).apply();
+            fixes.edit().putBoolean("web.cookieFix2", true).apply();
         }
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
@@ -5307,6 +5307,8 @@ public final class MainActivity extends Workspace {
                 ws.setBuiltInZoomControls(true);
                 ws.setDisplayZoomControls(false);
                 ws.setSupportMultipleWindows(false);
+                // same identity as the agent's browser: Google ties a sign-in to the browser that started it
+                ws.setUserAgentString(WebAgent.ua(ws.getUserAgentString()));
                 android.webkit.CookieManager.getInstance().setAcceptCookie(true);
                 android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
                 web.setBackgroundColor(0xffffffff);
