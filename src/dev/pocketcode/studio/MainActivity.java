@@ -83,6 +83,7 @@ public final class MainActivity extends Workspace {
         Toolbox.shims(this);
         Toolbox.watchOpens(this); // links the agent's tools open (OAuth sign-ins) go to the phone's browser
         Browser.shower = this::handoffPage; // the agent's browser hands a page to the user
+        Limits.migrate();
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
         if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once
@@ -3417,16 +3418,16 @@ public final class MainActivity extends Workspace {
         oneLine(when);
         r.addView(when, weight(0, W));
         String full = settings.id();
+        long[] probed = {0};
         Runnable show = () -> {
-            long at = Limits.resetAt(full);
+            long at = Math.max(Limits.resetAt(full), probed[0] > System.currentTimeMillis() ? probed[0] : 0);
             when.setText(at > 0 ? Limits.describe(at) : Limits.free(settings.provider, settings.model) ? "" : "Usage limit reached");
         };
         show.run();
         Thread t = new Thread(() -> {
             if (Limits.free(settings.provider, settings.model) && Limits.resetAt(full) == 0)
-                Limits.probe(settings.provider, settings.model);
+                probed[0] = Limits.probe(settings.provider, settings.model);
             runOnUiThread(show);
-            probeFreeModels(); // so the picker can show which free models still work
         }, "owl-limit");
         t.setDaemon(true);
         t.start();
@@ -4355,23 +4356,7 @@ public final class MainActivity extends Workspace {
      * label is updated in place.
      */
     void recheckLimits(List<Catalog.Model> models, SheetDialog d) {
-        List<Catalog.Model> free = new ArrayList<>();
-        for (Catalog.Model m : models)
-            if (m.free())
-                free.add(m);
-        if (free.isEmpty())
-            return;
-        java.util.concurrent.ExecutorService ex = java.util.concurrent.Executors.newFixedThreadPool(4);
-        for (Catalog.Model m : free)
-            ex.execute(() -> {
-                Limits.probe(m.provider.id, m.id);
-                runOnUiThread(() -> {
-                    TextView lim = limitLabels.get(m.full);
-                    if (lim != null && lim.isAttachedToWindow())
-                        paintLimit(lim, m.full);
-                });
-            });
-        ex.shutdown();
+        // Labels come only from real usage-limit errors (cleared by the next successful reply), so nothing to ask.
     }
     void modelSheet() {
         hideIme();

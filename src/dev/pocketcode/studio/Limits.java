@@ -48,7 +48,8 @@ final class Limits {
                 if (secs > 0)
                     at = System.currentTimeMillis() + secs * 1000;
             }
-            remember(provider + "/" + model, at);
+            // Not remembered: the gateway limits this anonymous check on its own, even while the app's real requests
+            // still work, so only a real usage-limit error from a run marks a model as limited (owner, 2026-12-31).
             return at;
         } catch (Exception e) {
             return 0;
@@ -58,6 +59,16 @@ final class Limits {
         }
     }
 
+    /** Drops limits saved by older builds from the anonymous check (they showed working models as limited). */
+    static void migrate() {
+        if (Prefs.p == null || Prefs.p.getBoolean("limit.migrated2", false))
+            return;
+        android.content.SharedPreferences.Editor e = Prefs.p.edit();
+        for (String k : Prefs.p.getAll().keySet())
+            if (k.startsWith("limit.reset/"))
+                e.remove(k);
+        e.putBoolean("limit.migrated2", true).apply();
+    }
     static void remember(String full, long at) {
         Prefs.put("limit.reset/" + full, at);
     }
