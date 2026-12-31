@@ -4329,8 +4329,46 @@ public final class MainActivity extends Workspace {
         t.setDaemon(true);
         t.start();
     }
+    /** Limit labels of the open model sheet, refreshed in place by recheckLimits(). */
+    final Map<String, TextView> limitLabels = new HashMap<>();
+    void paintLimit(TextView lim, String full) {
+        long at = Limits.resetAt(full);
+        if (at > 0) {
+            java.text.DateFormat tf = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT);
+            lim.setText("Limit · back " + tf.format(new Date(at)));
+            lim.setTextColor(RED);
+        } else {
+            lim.setText("Free");
+            lim.setTextColor(DIM);
+        }
+    }
+    /**
+     * Limits belong to the network (IP) and reset on their own, so the remembered times go stale. Each time the
+     * model sheet opens, every listed free model is asked again (an empty request, no tokens) in parallel and its
+     * label is updated in place.
+     */
+    void recheckLimits(List<Catalog.Model> models, SheetDialog d) {
+        List<Catalog.Model> free = new ArrayList<>();
+        for (Catalog.Model m : models)
+            if (m.free())
+                free.add(m);
+        if (free.isEmpty())
+            return;
+        java.util.concurrent.ExecutorService ex = java.util.concurrent.Executors.newFixedThreadPool(4);
+        for (Catalog.Model m : free)
+            ex.execute(() -> {
+                Limits.probe(m.provider.id, m.id);
+                runOnUiThread(() -> {
+                    TextView lim = limitLabels.get(m.full);
+                    if (lim != null && lim.isAttachedToWindow())
+                        paintLimit(lim, m.full);
+                });
+            });
+        ex.shutdown();
+    }
     void modelSheet() {
         hideIme();
+        limitLabels.clear();
         if (engine == null || engine.catalog.all.isEmpty()) {
             whenModels(this::modelSheet);
             return;
@@ -4364,15 +4402,11 @@ public final class MainActivity extends Workspace {
                                  : prefs.getString("effort/" + m.full, defaultEffort(m));
             if (!levels.contains(lv))
                 lv = defaultEffort(m);
-            long limitAt = Limits.resetAt(m.full);
-            if (limitAt > 0) { // this model is at its usage limit: say when it's back instead of "Free"
-                java.text.DateFormat tf = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT);
-                TextView lim = label("Limit · back " + tf.format(new Date(limitAt)), ts(11.5f), RED);
+            if (m.free() || Limits.resetAt(m.full) > 0) { // "Limit · back 09:40" while limited, else "Free"
+                TextView lim = label("", ts(11.5f), DIM);
+                paintLimit(lim, m.full);
+                limitLabels.put(m.full, lim);
                 r.addView(lim);
-                gap(r, 10);
-            } else if (m.free()) {
-                TextView free = label("Free", ts(11.5f), DIM);
-                r.addView(free);
                 gap(r, 10);
             }
             if (!levels.isEmpty()) {
@@ -4420,6 +4454,7 @@ public final class MainActivity extends Workspace {
             });
             list.addView(item, margin(F, W, 0, 1, 0, 1));
         }
+        recheckLimits(models, d);
         ScrollView sc = scroll(list);
         int rows = models.size();
         int max = (int) (screenHeight() * .55f);
@@ -5933,6 +5968,8 @@ public final class MainActivity extends Workspace {
         }
         PocketService.stop(this);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (problemText != null && problemText.isEmpty() && settings != null)
+            Limits.remember(settings.id(), 0); // the model answered: it is not limited (any more)
         boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
         if (same) {
             changed = changes;
