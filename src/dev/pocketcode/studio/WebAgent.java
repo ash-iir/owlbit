@@ -56,9 +56,13 @@ final class WebAgent {
         this.c = c;
     }
 
-    /** WebView's user agent without the embedded-browser marks; used by the agent and the handoff page alike. */
+    /**
+     * The user agent for the agent and the handoff page alike: WebView's own, unchanged. Google lets a sign-in through
+     * in a WebView that says it is one, but blocks one claiming to be Chrome ("browser may not be secure"), and a
+     * sign-in started under one identity and finished under another fails with its cookie error.
+     */
     static String ua(String base) {
-        return base.replace("; wv", "").replaceAll(" Version/\\d+(\\.\\d+)*", "");
+        return base;
     }
     static <T> T onMain(Callable<T> f, long ms) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper())
