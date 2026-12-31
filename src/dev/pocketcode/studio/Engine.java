@@ -111,6 +111,23 @@ final class Engine {
     void reset() {
         cancelled = false;
     }
+    /**
+     * An engine for one independent run (a conversation's turn): same installed OpenCode and model catalog, but its
+     * own process handle, stop flag, approvals and steering, so runs of different conversations never touch each
+     * other. Close it when the run ends.
+     */
+    Engine fork() {
+        Engine e = new Engine(app);
+        e.core = core;
+        e.modelFile = modelFile;
+        e.catalog = catalog;
+        return e;
+    }
+    /** Makes sure the engine files are in place (a fork made before the first start). */
+    void ready() throws Exception {
+        if (core == null)
+            install();
+    }
     void cancel() {
         cancelled = true;
         Process p = running;
@@ -577,6 +594,9 @@ final class Engine {
             String[] sid = {session};
             boolean[] done = {false};
             busy.clear();
+            synchronized (WARM) {
+                w.users++;
+            }
             java.net.HttpURLConnection[] feed = watch(w, pb.directory(), sid, done, line -> {
                 track(line);
                 sink.accept(line);
@@ -626,6 +646,10 @@ final class Engine {
                     done[0] = true;
                     if (feed[0] != null) feed[0].disconnect();
                 }
+                synchronized (WARM) {
+                    w.users--;
+                    w.used = System.currentTimeMillis();
+                }
                 busy.clear();
             }
         } finally {
@@ -662,7 +686,9 @@ final class Engine {
                             JSONObject d = e.optJSONObject("data");
                             if (d == null) continue;
                             String s = d.optString("sessionID");
-                            if (!s.isEmpty() && sid[0] != null && !sid[0].isEmpty() && !sid[0].equals(s)) continue;
+                            // several conversations can share this server: only this run's session (known from
+                            // its first event, before any tool runs)
+                            if (sid[0] == null || sid[0].isEmpty() || (!s.isEmpty() && !sid[0].equals(s))) continue;
                             String id = d.optString("id");
                             if (id.isEmpty()) continue;
                             if (type.equals("session.tool.success") || type.equals("session.tool.failed")) {
@@ -707,6 +733,8 @@ final class Engine {
         int port;
         String pass, key;
         volatile long used;
+        /** Runs talking to this server right now (several conversations can share it): never stopped under them. */
+        int users;
         final CountDownLatch up = new CountDownLatch(1);
         final ArrayDeque<String> out = new ArrayDeque<>();
         String tail() {
@@ -740,10 +768,11 @@ final class Engine {
                 w.key = key;
                 WARM.put(key, w);
                 start = true;
-                // phones are small: keep at most two configurations warm
-                while (WARM.size() > 2) {
-                    Iterator<Warm> it = WARM.values().iterator();
+                // phones are small: keep at most two configurations warm (more only while runs still use them)
+                for (Iterator<Warm> it = WARM.values().iterator(); WARM.size() > 2 && it.hasNext();) {
                     Warm old = it.next();
+                    if (old == w || old.users > 0)
+                        continue;
                     it.remove();
                     kill(old);
                 }
@@ -862,7 +891,7 @@ final class Engine {
         synchronized (WARM) {
             for (Iterator<Warm> it = WARM.values().iterator(); it.hasNext();) {
                 Warm w = it.next();
-                if (now - w.used > 15 * 60_000L || (w.proc != null && !w.proc.isAlive())) { it.remove(); idle.add(w); }
+                if ((w.users <= 0 && now - w.used > 15 * 60_000L) || (w.proc != null && !w.proc.isAlive())) { it.remove(); idle.add(w); }
             }
         }
         for (Warm w : idle) kill(w);

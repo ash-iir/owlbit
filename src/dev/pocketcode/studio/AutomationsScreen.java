@@ -93,7 +93,7 @@ final class AutomationsScreen {
         if (id.isEmpty())
             return;
         AutomationQueue.add(a, id, System.currentTimeMillis(), false);
-        if (a.running || !a.idle())
+        if (a.automationRunning() || !a.idle())
             a.tip("Will run when the current task finishes");
         a.drainAutomations();
     }

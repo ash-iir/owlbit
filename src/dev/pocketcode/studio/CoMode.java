@@ -161,6 +161,10 @@ final class CoMode implements CoView.Source {
     static CoMode current;
 
     final MainActivity a;
+    /** The engine this run's members use (its own, so stopping it stops only this run). */
+    volatile Engine engine;
+    /** This run's permission policy (its conversation's preset, whatever chat is on screen). */
+    volatile Policy policy;
     final File dir, cwd;
     final String task, chatKey, runProject, runChat;
     final Engine.Settings settings = new Engine.Settings();
@@ -191,6 +195,8 @@ final class CoMode implements CoView.Source {
 
     CoMode(MainActivity a, File dir, File cwd, String task, String chatKey, String runProject, String runChat) {
         this.a = a;
+        this.engine = a.engine;
+        this.policy = a.policy;
         this.dir = dir;
         this.cwd = cwd;
         this.task = task;
@@ -488,7 +494,7 @@ final class CoMode implements CoView.Source {
             for (Member m : members) {
                 Process p = m.proc.get();
                 if (p != null)
-                    a.engine.stop(p); // a leftover turn (late chatter) has nothing left to add
+                    engine.stop(p); // a leftover turn (late chatter) has nothing left to add
                 if (!m.status.equals("failed") && !m.status.equals("stopped"))
                     m.status = "done";
             }
@@ -508,7 +514,7 @@ final class CoMode implements CoView.Source {
             for (Member m : members) {
                 Process p = m.proc.get();
                 if (p != null)
-                    a.engine.stop(p);
+                    engine.stop(p);
                 if (!m.status.equals("failed") && !m.status.equals("done"))
                     m.status = "stopped";
                 m.queued = false;
@@ -540,7 +546,7 @@ final class CoMode implements CoView.Source {
             Thread.sleep(400);
             if (enough != null && enough.getAsBoolean())
                 return;
-            if (a.engine.isCancelled()) {
+            if (engine.isCancelled()) {
                 stop();
                 return;
             }
@@ -1172,7 +1178,7 @@ final class CoMode implements CoView.Source {
         String runPrompt = prompt;
         for (int attempt = 0;; attempt++) {
         try {
-            missed = a.engine.run(cwd, settingsFor(m), runPrompt, m.session, readOnly, withPolicy ? a.policy : null, dir,
+            missed = engine.run(cwd, settingsFor(m), runPrompt, m.session, readOnly, withPolicy ? policy : null, dir,
                     ev -> a.coPermission(m.name, ev, dir), line -> {
                         try {
                             JSONObject e = new JSONObject(line);
@@ -1422,7 +1428,7 @@ final class CoMode implements CoView.Source {
                 }
                 Process p = m.proc.get();
                 if (p != null)
-                    a.engine.stop(p);
+                    engine.stop(p);
                 post("you", "@coordinator I paused @" + m.name + ".");
                 break;
             }
@@ -1449,7 +1455,7 @@ final class CoMode implements CoView.Source {
                 }
                 Process p = m.proc.get();
                 if (p != null)
-                    a.engine.stop(p);
+                    engine.stop(p);
                 post("you", "@coordinator I stopped @" + m.name + ".");
                 break;
             }

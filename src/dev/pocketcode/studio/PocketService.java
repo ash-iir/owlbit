@@ -53,6 +53,17 @@ public final class PocketService extends Service {
         } catch (Exception ignored) {
         }
     }
+    /** Sets what the notification shows and where a tap opens, right away (several chats running change it). */
+    static void set(Context c, String t, String x, String project, String chat) {
+        if (!active)
+            return;
+        title = t;
+        text = x;
+        openProject = project == null ? "" : project;
+        openChat = chat == null ? "" : chat;
+        lastUpdate = 0;
+        update(c, null, null);
+    }
     static void stop(Context c) {
         synchronized (PocketService.class) {
             appActive = false;

@@ -161,8 +161,10 @@ final class HeadlessRunner {
             if (head == null)
                 return;
             MainActivity a = MainActivity.live;
-            CoMode co = CoMode.current;
-            boolean appBusy = (a != null && (a.running || a.busy)) || (co != null && co.live);
+            // the window's own chats keep running beside it: wait only for an engine job, the window's automation
+            // (one at a time) or a run working in the same project (one staging folder)
+            boolean appBusy = (a != null && a.busy) || MainActivity.appAutomations > 0
+                    || MainActivity.stageBusy(projectOf(c, head));
             if (appBusy || !claim("headless")) {
                 // the window (in the background) is still working: wait for it, at most 30 minutes
                 long now = System.currentTimeMillis();
@@ -188,6 +190,12 @@ final class HeadlessRunner {
         }
     }
 
+    /** The project an entry runs in (as runOne picks it). */
+    private static String projectOf(Context c, JSONObject head) {
+        JSONObject auto = AutomationStore.find(c, head.optString("id", ""));
+        String pn = auto == null ? "" : auto.optString("project", "").trim();
+        return pn.isEmpty() || !Project.valid(pn) ? MainActivity.SCRATCH : pn;
+    }
     /** An entry that broke before it could run (bad chat name, unwritable files…): failed, never retried forever. */
     private static void giveUp(Context c, JSONObject head, Exception ex) {
         android.util.Log.w("Owlbit", "headless automation run failed", ex);

@@ -279,8 +279,7 @@ final class AppTools {
         if (trig != null) o.put("trigger", trig);
         // runs report back into the conversation the automation was made in
         String[] here = ui(m -> {
-            String k = m.running && !m.runKey.isEmpty() ? m.runKey
-                    : m.project == null || m.chatName.isEmpty() ? "" : MainActivity.key(m.project.root.getName(), m.chatName);
+            String k = m.toolChatKey();
             int cut = k.lastIndexOf('/');
             return cut <= 0 ? null : new String[] {k.substring(0, cut), k.substring(cut + 1)};
         });
@@ -493,8 +492,8 @@ final class AppTools {
     private static JSONObject chatDelete(String project, String id) throws Exception {
         File f = chatFile(project, id);
         String proj = f.getParentFile().getParentFile().getName(), file = f.getName();
-        String run = ui(m -> m.runKey);
-        if (run != null && run.equals(MainActivity.key(proj, file)) && ui(m -> m.running) == Boolean.TRUE)
+        if (ui(m -> m.toolChatKey().equals(MainActivity.key(proj, file)) && m.runs.containsKey(m.toolChatKey()))
+                == Boolean.TRUE)
             return WebAgent.error("That is the conversation you are running in; it can't delete itself.");
         Boolean done = ui(m -> {
             m.deleteChat(proj, file);

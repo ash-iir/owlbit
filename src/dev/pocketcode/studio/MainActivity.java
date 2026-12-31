@@ -54,8 +54,6 @@ public final class MainActivity extends Workspace {
     /** Steered messages the running turn could not take: already shown as bubbles, sent next without a new one. */
     final List<String> unsent = new ArrayList<>();
     String unsentNow;
-    /** True while a normal chat turn runs (not compaction / plan review): typed messages can steer it. */
-    volatile boolean steerable;
     final List<String> mentions = new ArrayList<>();
     final List<File> uploads = new ArrayList<>();
     final Set<String> sessionAllow = new HashSet<>();
@@ -79,6 +77,446 @@ public final class MainActivity extends Workspace {
         /** For OpenCode forms (question tool, web search provider…): the form event; result = the user's answer. */
         JSONObject form, result;
         String summary = "";
+    }
+
+    // ------------------------------------------------------------------ runs, one per conversation
+    /**
+     * One live run of one conversation: a chat turn, a compaction or a Co mode run. Conversations run side by side,
+     * each run with its own engine (its own process tree, Stop, approvals and steering). While its conversation is on
+     * screen, the conversation's state lives in the activity's fields (messages, session…) exactly as before; when the
+     * user opens another conversation that state is kept here ({@link #stashShown}) and comes back when the
+     * conversation is opened again ({@link #restoreShown}), so every chat shows its own live state.
+     */
+    static final class ChatRun {
+        final String kind, project, chat, key;
+        final Project proj;
+        volatile Engine engine;
+        /** Its conversation's preset, whatever chat is on screen. */
+        final Policy policy;
+        /** The model it was started with (changing the model elsewhere doesn't change a running turn). */
+        final Engine.Settings settings = new Engine.Settings();
+        File brain;
+        volatile boolean steerable;
+        /** Started by an automation: automations run one at a time among themselves. */
+        boolean automation;
+        /** For the foreground notification: "Responding…" / "Co mode", what it is about, and its live progress. */
+        String title = "Responding\u2026", name = "", status = "";
+        /** Actions waiting for this run to end (afterRun / afterStop): they run then, while its chat is on screen. */
+        final List<Runnable> after = new ArrayList<>();
+        /** Tools still running: part id → {tool, target, output, start}; drawn again when the chat comes back. */
+        final Map<String, Object[]> tools = new LinkedHashMap<>();
+        // the conversation's state while it is not on screen
+        JSONArray messages = new JSONArray();
+        String session = "", chatTitle = "", chatAutomation = "", preset = "", thinkingText = "Thinking\u2026",
+                liveProgress = "";
+        long ctxTokens;
+        boolean coSticky, chatPinned;
+        final List<String> queued = new ArrayList<>(), unsent = new ArrayList<>();
+        final Set<String> sessionAllow = new HashSet<>();
+        Artifacts artifacts;
+        Approval approval;
+        ChatRun(String kind, Project proj, String chat, Policy base, Engine.Settings s) {
+            this.kind = kind;
+            this.proj = proj;
+            this.project = proj.root.getName();
+            this.chat = chat;
+            this.key = MainActivity.key(project, chat);
+            policy = new Policy(base.a);
+            settings.provider = s.provider;
+            settings.model = s.model;
+            settings.url = s.url;
+            settings.key = s.key;
+            settings.effort = s.effort;
+        }
+    }
+    /** Every live run by conversation key (main thread only). */
+    final Map<String, ChatRun> runs = new LinkedHashMap<>();
+    /** The live run of the conversation on screen, or null ({@link #running} mirrors it). */
+    ChatRun shownRun;
+    /** Live automation runs in this window (read by HeadlessRunner from its own thread). */
+    static volatile int appAutomations;
+    final java.util.concurrent.ExecutorService runPool = java.util.concurrent.Executors.newCachedThreadPool();
+
+    boolean shown(ChatRun r) {
+        return r != null && r == shownRun;
+    }
+    /** An automation run is live in this window (automations run one at a time among themselves). */
+    boolean automationRunning() {
+        for (ChatRun r : runs.values())
+            if (r.automation)
+                return true;
+        return false;
+    }
+    /** The conversation the agent's own tools act on: the one on screen when it runs, else the only live one. */
+    String toolChatKey() {
+        if (shownRun != null)
+            return shownRun.key;
+        if (runs.size() == 1)
+            return runs.values().iterator().next().key;
+        return project == null || chatName.isEmpty() ? "" : key(project.root.getName(), chatName);
+    }
+    /** The open conversation's state goes into its live run (when it has one) before another conversation is shown. */
+    void stashShown() {
+        ChatRun r = shownRun;
+        shownRun = null;
+        running = false;
+        runKey = "";
+        if (r == null)
+            return;
+        r.messages = messages;
+        r.session = session;
+        r.ctxTokens = ctxTokens;
+        r.chatTitle = chatTitle;
+        r.chatAutomation = chatAutomation;
+        r.coSticky = coSticky;
+        r.chatPinned = chatPinned;
+        r.preset = policy.override;
+        r.queued.clear();
+        r.queued.addAll(queued);
+        r.unsent.clear();
+        r.unsent.addAll(unsent);
+        r.sessionAllow.clear();
+        r.sessionAllow.addAll(sessionAllow);
+        if (artifacts != null)
+            r.artifacts = artifacts;
+        r.thinkingText = thinkingText;
+        r.liveProgress = liveProgress;
+        r.approval = approval;
+        approval = null;
+        clearLive();
+    }
+    /** Shows a live run's conversation from the state it keeps (newer than its file). */
+    void restoreShown(ChatRun r) {
+        messages = r.messages;
+        session = r.session;
+        ctxTokens = r.ctxTokens;
+        chatTitle = r.chatTitle;
+        chatAutomation = r.chatAutomation;
+        coSticky = r.coSticky;
+        chatPinned = r.chatPinned;
+        policy.override = r.preset;
+        chatName = r.chat;
+        queued.clear();
+        queued.addAll(r.queued);
+        unsent.clear();
+        unsent.addAll(r.unsent);
+        sessionAllow.clear();
+        sessionAllow.addAll(r.sessionAllow);
+        if (r.artifacts == null) {
+            Artifacts made = new Artifacts(this, Artifacts.brain(chats(), chatName));
+            made.onCommentsChanged = this::render;
+            r.artifacts = made;
+        }
+        artifacts = r.artifacts;
+        thinkingText = r.thinkingText;
+        liveProgress = r.liveProgress;
+        approval = r.approval;
+        r.approval = null;
+        shownRun = r;
+        running = true;
+        runKey = r.key;
+    }
+    /** A new run of the conversation on screen. */
+    ChatRun beginRun(String kind) {
+        if (chatName.isEmpty())
+            chatName = System.currentTimeMillis() + ".json";
+        ChatRun r = new ChatRun(kind, project, chatName, policy, settings);
+        r.preset = policy.override;
+        r.policy.override = policy.override;
+        r.artifacts = artifacts;
+        runs.put(r.key, r);
+        shownRun = r;
+        running = true;
+        runKey = r.key;
+        lastRunProject = r.project;
+        lastRunChat = r.chat;
+        return r;
+    }
+    /** Set while an automation's prompt is submitted on screen: the run it starts is that automation's. */
+    boolean autoStarting;
+    /** The conversation's title for a line of text ("New conversation" when it has none yet). */
+    String chatTitleOf(String proj, String chat) {
+        ChatRun r = runs.get(key(proj, chat));
+        String t = r == null ? "" : titleOf(r);
+        if (t.isEmpty())
+            t = meta(new File(new File(new File(projects, proj), "chats"), chat)).title;
+        return t == null || t.isEmpty() ? "New conversation" : t;
+    }
+    /** That conversation is a Co mode one (its follow-ups start a team). */
+    boolean chatIsCo(String proj, String chat) {
+        if (project != null && project.root.getName().equals(proj) && chatName.equals(chat))
+            return coSticky;
+        ChatRun r = runs.get(key(proj, chat));
+        if (r != null)
+            return shown(r) ? coSticky : r.coSticky;
+        try {
+            File f = Project.child(new File(new File(projects, proj), "chats"), chat);
+            return f.isFile() && new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"))
+                    .optBoolean("co", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    /** This run is an automation's (one at a time among themselves, see drainAutomationsNow). */
+    void markAutomation(ChatRun r) {
+        if (!r.automation) {
+            r.automation = true;
+            appAutomations++;
+        }
+    }
+    /** The run is over: its chat is no longer live, its engine is closed and the notification follows. */
+    void endRun(ChatRun r) {
+        if (runs.get(r.key) == r)
+            runs.remove(r.key);
+        boolean wasShown = shown(r);
+        if (wasShown) {
+            shownRun = null;
+            running = false;
+            runKey = "";
+        }
+        if (r.automation)
+            appAutomations = Math.max(0, appAutomations - 1);
+        Engine e = r.engine;
+        if (e != null && e != engine)
+            e.close();
+        if (runs.isEmpty())
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        serviceEnd();
+        if (!r.after.isEmpty()) {
+            List<Runnable> next = new ArrayList<>(r.after);
+            r.after.clear();
+            if (wasShown) // they act on the chat on screen: only while it still is
+                getWindow().getDecorView().post(() -> {
+                    if (project != null && key(project.root.getName(), chatName).equals(r.key))
+                        for (Runnable fn : next) fn.run();
+                });
+        }
+    }
+    /** Stops one run (its own process tree only). */
+    void stopRun(ChatRun r) {
+        if (r == null)
+            return;
+        CoMode co = CoMode.current;
+        if ("co".equals(r.kind) && co != null && co.live && co.chatKey.equals(r.key)) {
+            stopCo();
+            return;
+        }
+        Engine e = r.engine;
+        if (e != null)
+            e.cancel();
+        think(r, "Stopping\u2026");
+    }
+    void stopAllRuns() {
+        for (ChatRun r : new ArrayList<>(runs.values()))
+            stopRun(r);
+    }
+    JSONArray msgs(ChatRun r) {
+        return shown(r) ? messages : r.messages;
+    }
+    static void recordInto(JSONArray msgs, String role, String text, long t0, long t1) {
+        try {
+            JSONObject m = new JSONObject().put("role", role).put("text", text).put("t", System.currentTimeMillis());
+            if (role.equals("tool") && t0 > 0)
+                m.put("t0", t0).put("t1", t1);
+            msgs.put(m);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+    /** Records into the run's conversation (no bubble). */
+    void rec(ChatRun r, String role, String text) {
+        if (shown(r))
+            record(role, text);
+        else
+            recordInto(r.messages, role, text, 0, 0);
+    }
+    /** Adds to the run's conversation: a live bubble when it is on screen. */
+    void put(ChatRun r, String role, String text) {
+        if (shown(r))
+            append(role, text);
+        else
+            recordInto(r.messages, role, text, 0, 0);
+    }
+    void putTool(ChatRun r, String desc, long t0, long t1) {
+        if (shown(r)) {
+            toolT0 = t0;
+            toolT1 = t1;
+            append("tool", desc);
+            toolT0 = toolT1 = 0;
+        } else
+            recordInto(r.messages, "tool", desc, t0, t1);
+    }
+    String sess(ChatRun r) {
+        return shown(r) ? session : r.session;
+    }
+    void sess(ChatRun r, String id) {
+        if (shown(r))
+            session = id;
+        else
+            r.session = id;
+    }
+    void ctx(ChatRun r, long used) {
+        if (shown(r)) {
+            ctxTokens = used;
+            if (ctxView != null)
+                ctxView.refresh();
+        } else
+            r.ctxTokens = used;
+    }
+    String titleOf(ChatRun r) {
+        return shown(r) ? chatTitle : r.chatTitle;
+    }
+    List<String> queueOf(ChatRun r) {
+        return shown(r) ? queued : r.queued;
+    }
+    /** The run's thinking line (on screen when its chat is) and the notification. */
+    void think(ChatRun r, String text) {
+        if (shown(r)) {
+            setThinking(text);
+            return;
+        }
+        r.thinkingText = text;
+        r.status = r.liveProgress.isEmpty() ? text : r.liveProgress;
+        if (!"co".equals(r.kind))
+            serviceUpdate();
+    }
+    void progress(ChatRun r, String line) {
+        if (shown(r))
+            liveProgress = line;
+        else
+            r.liveProgress = line;
+    }
+    void liveToolOf(ChatRun r, String id, String tool, String target, String out, long start) {
+        if (id.isEmpty())
+            return;
+        r.tools.put(id, new Object[] {tool, target, out, start});
+        if (shown(r))
+            liveTool(id, tool, target, out, start);
+    }
+    void doneToolOf(ChatRun r, String id) {
+        r.tools.remove(id);
+        if (shown(r))
+            doneTool(id);
+    }
+    /** Writes a run's conversation to its file (from the screen's fields when it is the one on screen). */
+    void saveRun(ChatRun r) {
+        if (shown(r)) {
+            saveChat();
+            return;
+        }
+        try {
+            writeChat(new File(new File(projects, r.project), "chats"), r.chat, r.chatTitle, r.coSticky,
+                    r.chatAutomation, r.chatPinned, 0, r.preset, r.session, r.ctxTokens, r.messages);
+        } catch (Exception e) {
+            tip("Couldn\u2019t save chat");
+        }
+    }
+    String redact(ChatRun r, String s) {
+        return redactWith(r.settings.key, r.proj.stage, s);
+    }
+
+    // ------------------------------------------------------------------ the foreground notification
+    /** The latest run that is still going. */
+    ChatRun newestRun() {
+        ChatRun last = null;
+        for (ChatRun r : runs.values()) last = r;
+        return last;
+    }
+    /** The notification shows every running conversation: one by its progress, several as "N chats running". */
+    void serviceShow(boolean now) {
+        int n = runs.size();
+        ChatRun one = newestRun();
+        if (one == null)
+            return;
+        if (n == 1) {
+            if (now)
+                PocketService.set(this, one.title, one.status.isEmpty() ? one.name : one.status, one.project, one.chat);
+            else
+                PocketService.update(this, one.title, one.status.isEmpty() ? one.name : one.status);
+            return;
+        }
+        StringBuilder b = new StringBuilder();
+        for (ChatRun r : runs.values()) {
+            String t = titleOf(r);
+            if (t.isEmpty())
+                t = r.name.isEmpty() ? "New conversation" : r.name;
+            b.append(b.length() == 0 ? "" : " \u00b7 ").append(t);
+        }
+        if (now)
+            PocketService.set(this, n + " chats running", b.toString(), "", "");
+        else
+            PocketService.update(this, n + " chats running", b.toString());
+    }
+    void serviceUpdate() {
+        serviceShow(false);
+    }
+    void serviceStart(ChatRun r) {
+        if (runs.size() <= 1 || !PocketService.appActive)
+            PocketService.start(this, r.title, r.status.isEmpty() ? r.name : r.status, r.project, r.chat);
+        if (runs.size() > 1)
+            serviceShow(true);
+    }
+    void serviceEnd() {
+        if (runs.isEmpty())
+            PocketService.stop(this);
+        else
+            serviceShow(true);
+    }
+    static int notifyId(int base, String key) {
+        return base * 0x10000 + (key.hashCode() & 0xffff);
+    }
+
+    // ------------------------------------------------------------------ the project's staging folder, shared
+    /**
+     * Runs of several conversations of one project work in its one staging folder: the first run copies the files in
+     * (prepare), later ones join it, and the last one out keeps what changed for review (or drops a folder that only
+     * read-only runs used). Project name → {runs using it, whether one of them may write}.
+     */
+    static final Map<String, int[]> STAGES = new HashMap<>();
+    static void stageIn(Project p) throws IOException {
+        synchronized (STAGES) {
+            int[] u = STAGES.get(p.root.getName());
+            if (u == null || u[0] <= 0) {
+                p.prepare();
+                u = new int[2];
+                STAGES.put(p.root.getName(), u);
+            }
+            u[0]++;
+        }
+    }
+    /** Ends one run's use; {@code keep} = it may have written (finish), else read-only (discard). Returns the changes. */
+    static List<String> stageOut(Project p, boolean keep) throws IOException {
+        synchronized (STAGES) {
+            int[] u = STAGES.get(p.root.getName());
+            if (u != null && keep)
+                u[1] = 1;
+            if (u != null && --u[0] > 0)
+                return keep ? p.differences() : new ArrayList<String>();
+            STAGES.remove(p.root.getName());
+            if (u != null && u[1] != 0 || u == null && keep)
+                return p.finish();
+            p.discard();
+            return new ArrayList<>();
+        }
+    }
+    /** A run of this window works in this project's staging folder right now. */
+    static boolean stageBusy(String project) {
+        synchronized (STAGES) {
+            int[] u = project == null ? null : STAGES.get(project);
+            return u != null && u[0] > 0;
+        }
+    }
+    /** After a failed start (nothing staged by this run): what the run used to do, unless other runs use the folder. */
+    static List<String> stageFallback(Project p, boolean keep) {
+        try {
+            if (stageBusy(p.root.getName()))
+                return new ArrayList<>();
+            if (keep)
+                return p.finish();
+            p.discard();
+        } catch (Exception ignored) {
+        }
+        return new ArrayList<>();
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -176,13 +614,7 @@ public final class MainActivity extends Workspace {
         applyAppearance();
         boot();
         root.postDelayed(() -> Updater.onOpen(this), 2500); // what's new / update check on every open
-        PocketService.onStop = () -> {
-            CoMode co = CoMode.current;
-            if (co != null && co.live)
-                stopCo();
-            else if (running)
-                engine.cancel();
-        };
+        PocketService.onStop = this::stopAllRuns; // the notification's Stop: every running chat
         // A recreated window (or one relaunched from Recents) carries the intent it was first opened with: replaying
         // it would reopen an old notification's chat or run an automation again.
         Intent first = getIntent();
@@ -354,14 +786,11 @@ public final class MainActivity extends Workspace {
                 openConversation(op, oc);
                 return;
             }
-            // A live turn records into the open conversation (append/finishRun), so it stays in view until the
-            // run ends; another job (restore, import…) may change the open chat or project: show "Loading…".
+            // Another job (restore, import…) may change the open chat or project: show "Loading…". Live runs never
+            // hold a conversation on screen (each keeps its own state).
             String[] want = {op, oc};
             pendingOpen = want;
-            if (running)
-                tip("Opens when the current run finishes");
-            else
-                openingNote = "Loading conversation…";
+            openingNote = "Loading conversation…";
             tab = AGENT;
             render();
             idle(() -> {
@@ -369,17 +798,13 @@ public final class MainActivity extends Workspace {
                     return; // the user went elsewhere meanwhile
                 pendingOpen = null;
                 openingNote = "";
-                if (running || !queued.isEmpty() || !unsent.isEmpty()) { // the next turn of the run already started
-                    render();
-                    return;
-                }
                 openConversation(op, oc);
             });
         });
     }
     /** Reading a conversation from disk needs no engine: it only waits for runs and for jobs other than boot. */
     boolean openableNow() {
-        return !busy || (engineStarting && !running);
+        return !busy || engineStarting;
     }
     void loadingView() {
         header.setVisibility(View.GONE);
@@ -445,60 +870,118 @@ public final class MainActivity extends Workspace {
     static final String RUN = "ag.run";
     static final String CONTINUE = "The app was restarted while you were working on my last request, so your turn "
             + "was cut off. Continue exactly where you stopped (check what you already did first) and finish it.";
+    /** Runs in progress (one entry per conversation), written synchronously so they survive an update or force stop. */
+    JSONArray runMarks() {
+        String raw = prefs.getString(RUN, "").trim();
+        try {
+            if (raw.startsWith("["))
+                return new JSONArray(raw);
+            if (raw.startsWith("{")) // one run, as written before conversations ran side by side
+                return new JSONArray().put(new JSONObject(raw));
+        } catch (JSONException ignored) {
+        }
+        return new JSONArray();
+    }
+    void saveMarks(JSONArray marks) {
+        if (marks.length() == 0)
+            prefs.edit().remove(RUN).commit();
+        else
+            prefs.edit().putString(RUN, marks.toString()).commit();
+    }
+    int markIndex(JSONArray marks, String runProject, String runChat) {
+        for (int i = 0; i < marks.length(); i++) {
+            JSONObject o = marks.optJSONObject(i);
+            if (o != null && o.optString("project").equals(runProject) && o.optString("chat").equals(runChat))
+                return i;
+        }
+        return -1;
+    }
     /** The run in progress, written synchronously so it survives an app update, force stop or process death. */
-    void markRun(String kind, String runProject, String runChat, String dir, String prompt, boolean plan) {
+    void markRun(String kind, String runProject, String runChat, String dir, String prompt, boolean plan, String sid) {
         try {
             JSONObject r = new JSONObject().put("kind", kind).put("project", runProject).put("chat", runChat)
                                    .put("dir", dir).put("prompt", prompt).put("plan", plan)
-                                   .put("session", kind.equals("chat") ? session : "").put("t", System.currentTimeMillis());
-            String old = prefs.getString(RUN, "");
-            if (!old.isEmpty()) {
-                JSONObject o = new JSONObject(old);
-                if (o.optString("project").equals(runProject) && o.optString("chat").equals(runChat))
-                    r.put("tries", o.optInt("tries", 0));
-            }
-            prefs.edit().putString(RUN, r.toString()).commit();
+                                   .put("session", kind.equals("chat") ? sid : "").put("t", System.currentTimeMillis());
+            JSONArray marks = runMarks();
+            int at = markIndex(marks, runProject, runChat);
+            if (at >= 0) {
+                r.put("tries", marks.getJSONObject(at).optInt("tries", 0));
+                marks.put(at, r);
+            } else
+                marks.put(r);
+            saveMarks(marks);
         } catch (JSONException ignored) {
         }
     }
-    void runSession(String id) {
+    void runSession(String runProject, String runChat, String id) {
         try {
-            String raw = prefs.getString(RUN, "");
-            if (raw.isEmpty())
+            JSONArray marks = runMarks();
+            int at = markIndex(marks, runProject, runChat);
+            if (at < 0 || !"chat".equals(marks.getJSONObject(at).optString("kind")))
                 return;
-            JSONObject r = new JSONObject(raw);
-            if (!"chat".equals(r.optString("kind")))
-                return;
-            prefs.edit().putString(RUN, r.put("session", id).toString()).commit();
+            marks.getJSONObject(at).put("session", id);
+            saveMarks(marks);
         } catch (JSONException ignored) {
         }
     }
-    void clearRun() {
-        prefs.edit().remove(RUN).commit();
+    void clearRun(String runProject, String runChat) {
+        JSONArray marks = runMarks();
+        int at = markIndex(marks, runProject, runChat);
+        if (at < 0)
+            return;
+        marks.remove(at);
+        saveMarks(marks);
+    }
+    /** This conversation has an interrupted run that can be resumed. */
+    boolean resumable(String runProject, String runChat) {
+        return markIndex(runMarks(), runProject, runChat) >= 0;
     }
     /**
-     * On start (engine online): a run that was still marked active was cut off by a restart. Reopen its conversation
-     * and continue it: a chat turn continues on its OpenCode session with a "continue" nudge (or is re-sent if no
-     * session existed yet); a Co mode run is rebuilt from its state.json. After two failed automatic attempts, or when
-     * it cannot start, the conversation shows a Resume button instead.
+     * On start (engine online): runs that were still marked active were cut off by a restart. Each continues: a chat
+     * turn on its OpenCode session (re-sent if no session existed yet), a Co mode run from its state.json. The first
+     * one opens on screen as before; others continue in their conversations in the background. After two failed
+     * automatic attempts, or when it cannot start, the conversation shows a Resume button instead ({@code manual}:
+     * that button, for the conversation on screen).
      */
     void resumeInterrupted(boolean manual) {
-        String raw = prefs.getString(RUN, "");
-        if (raw.isEmpty() || running || busy || !online)
+        if (busy || !online)
             return;
+        JSONArray marks = runMarks();
+        boolean opened = false;
+        for (int i = 0; i < marks.length(); i++) {
+            JSONObject r = marks.optJSONObject(i);
+            if (r == null)
+                continue;
+            String proj = r.optString("project"), chat = r.optString("chat");
+            if (runs.containsKey(key(proj, chat)))
+                continue;
+            if (manual && !(project != null && project.root.getName().equals(proj) && chatName.equals(chat)))
+                continue;
+            if (resumeOne(r, manual, !opened))
+                opened = true;
+        }
+    }
+    /** Resumes one interrupted run; true when it opened its conversation on screen. */
+    boolean resumeOne(JSONObject r, boolean manual, boolean onScreen) {
+        String proj = r.optString("project"), chat = r.optString("chat"), kind = r.optString("kind");
         try {
-            JSONObject r = new JSONObject(raw);
-            String proj = r.optString("project"), chat = r.optString("chat"), kind = r.optString("kind");
             File chatFile = new File(new File(new File(projects, proj), "chats"), chat);
             if (!chatFile.isFile() || System.currentTimeMillis() - r.optLong("t") > 2 * 86400000L) {
-                clearRun();
-                return;
+                clearRun(proj, chat);
+                return false;
             }
             if (!manual && r.optBoolean("manual", false))
-                return;
+                return false;
+            if (!onScreen && kind.equals("co"))
+                return false; // one Co mode run at a time: it resumes on a later start
             int tries = manual ? 0 : r.optInt("tries", 0);
+            JSONArray marks = runMarks();
+            int at = markIndex(marks, proj, chat);
             if (tries >= 2) {
-                prefs.edit().putString(RUN, r.put("manual", true).toString()).commit();
+                if (at >= 0) {
+                    marks.put(at, r.put("manual", true));
+                    saveMarks(marks);
+                }
                 String msg = "This run was interrupted by an app restart and couldn’t resume automatically.";
                 if (project.root.getName().equals(proj) && chatName.equals(chat)) {
                     record("resume", msg);
@@ -507,12 +990,24 @@ public final class MainActivity extends Workspace {
                 } else
                     appendToChatFile(proj, chat, "resume", msg);
                 metas.remove(chatFile.getPath());
-                return;
+                return false;
             }
-            prefs.edit().putString(RUN, r.put("tries", tries + 1).put("manual", false).toString()).commit();
+            if (at >= 0) {
+                marks.put(at, r.put("tries", tries + 1).put("manual", false));
+                saveMarks(marks);
+            }
+            String again = r.optString("prompt");
+            // Send the request the run stopped on again (same session keeps the context), never a "continue" prompt.
+            String text = r.optBoolean("plan") && !again.startsWith("/plan") ? "/plan " + again : again;
+            if (!onScreen) {
+                if (!canAside(proj, chat, text))
+                    return false;
+                sendAside(proj, chat, text, "", "↻ Resumed after restart", "", false, r.optString("session", ""));
+                return false;
+            }
             openConversation(proj, chat);
             if (!project.root.getName().equals(proj) || !chatName.equals(chat))
-                return;
+                return false;
             if (kind.equals("co")) {
                 File dir = new File(chats(), r.optString("dir"));
                 CoMode co = CoMode.restore(this, dir, project.stage, key(proj, chat), proj, chat);
@@ -528,15 +1023,15 @@ public final class MainActivity extends Workspace {
                     session = sid;
                 resuming = true;
                 try {
-                    String again = r.optString("prompt");
-                    // Send the request the run stopped on again (same session keeps the context), never a "continue" prompt.
-                    send(r.optBoolean("plan") && !again.startsWith("/plan") ? "/plan " + again : again);
+                    send(text);
                 } finally {
                     resuming = false;
                 }
             }
+            return true;
         } catch (Exception e) {
-            clearRun();
+            clearRun(proj, chat);
+            return false;
         }
     }
     @Override
@@ -549,7 +1044,7 @@ public final class MainActivity extends Workspace {
             Browser.showerOwner = null;
         }
         // A run in progress keeps going in the foreground service; only an idle app tears the engine down.
-        boolean working = running || busy;
+        boolean working = !runs.isEmpty() || busy;
         if (engine != null && !working)
             engine.close();
         if (!working)
@@ -559,16 +1054,7 @@ public final class MainActivity extends Workspace {
     }
     @Override
     void detachedDone() {
-        if (!running)
-            return;
-        running = false;
-        try {
-            saveChat();
-        } catch (Exception ignored) {
-        }
-        PocketService.stop(this);
-        if (!automationFinished(lastRunProject, lastRunChat, false, ""))
-            alertUser("Agent finished", "Open the conversation to see the result.", false);
+        // runs finish on their own (detachedRun); a plain job has nothing to record
     }
     @Override
     public void onBackPressed() {
@@ -645,17 +1131,31 @@ public final class MainActivity extends Workspace {
         if (automation != null && !automation.isEmpty()) {
             String name = projectName == null || projectName.trim().isEmpty() || !Project.valid(projectName.trim()) ? SCRATCH
                                                                                                                  : projectName.trim();
-            // never take over a conversation while a reply (or an engine job) is still running
-            if (running) {
-                afterRun(() -> runPrompt(projectName, prompt, automation, chat, note));
-                return false;
-            }
             if (!idle(() -> runPrompt(projectName, prompt, automation, chat, note)))
                 return false;
             JSONObject auto = AutomationReceiver.find(this, automation);
             String autoName = auto == null ? "Automation" : auto.optString("name", "Automation");
             boolean exists = chat != null && !chat.isEmpty()
                     && new File(new File(new File(projects, name), "chats"), chat).isFile();
+            if (exists && runs.containsKey(key(name, chat)))
+                return false; // its conversation is still answering: the queue tries again when it ends
+            String target = exists ? chat : "";
+            if (watchingLive(name, target)) {
+                // the user watches another live chat: the automation runs in its own conversation in the background
+                if (!canAside(name, target, prompt.trim()))
+                    return false;
+                ChatRun r = sendAside(name, target, prompt.trim(), autoName,
+                        note != null && !note.isEmpty() ? note : "Automation \u00b7 " + autoName, automation, true, null);
+                if (r == null)
+                    return false;
+                if (auto != null) // later runs continue here
+                    try {
+                        auto.put("project", name).put("chat", r.chat);
+                        new AutomationsScreen(this).upsert(auto);
+                    } catch (JSONException ignored) {
+                    }
+                return true;
+            }
             if (exists) {
                 openConversation(name, chat);
                 if (project == null || !project.root.getName().equals(name) || !chatName.equals(chat))
@@ -676,7 +1176,12 @@ public final class MainActivity extends Workspace {
             record("note", note != null && !note.isEmpty() ? note : "Automation \u00b7 " + autoName);
             saveChat();
             render();
-            submitText(prompt.trim());
+            autoStarting = true;
+            try {
+                submitText(prompt.trim());
+            } finally {
+                autoStarting = false;
+            }
             return true;
         }
         String name = projectName == null || projectName.trim().isEmpty() ? SCRATCH : projectName.trim();
@@ -756,9 +1261,13 @@ public final class MainActivity extends Workspace {
             drainFollowUps();
             return;
         }
-        // Same waits as drainAutomationsNow: never over a running reply, an engine job or anything already waiting.
-        if (running || !idle() || booting || pendingRun != null || pendingSubmit != null || !queued.isEmpty()
-                || !unsent.isEmpty() || VoiceCall.active != null) {
+        // Waits only for what it would collide with: its own conversation still answering, an engine job, a Co mode
+        // team when it starts one (one at a time), or anything already waiting to be sent on screen.
+        boolean co = coCommand(text) != null || chatIsCo(name, chat);
+        boolean aside = watchingLive(name, chat);
+        if (runs.containsKey(key(name, chat)) || !idle() || booting || pendingRun != null || pendingSubmit != null
+                || (!aside && (!queued.isEmpty() || !unsent.isEmpty())) || VoiceCall.active != null
+                || (co && CoMode.current != null && CoMode.current.live)) {
             retryFollowUps();
             return;
         }
@@ -768,6 +1277,16 @@ public final class MainActivity extends Workspace {
                 autoBootAt = now;
                 boot();
             }
+            retryFollowUps();
+            return;
+        }
+        if (aside) { // the user watches another live chat: answer in the background instead of taking the screen
+            if (!canAside(name, chat, text)) {
+                retryFollowUps();
+                return;
+            }
+            FollowUps.remove(this, fid);
+            sendAside(name, chat, text, "", null, "", true, null);
             retryFollowUps();
             return;
         }
@@ -815,7 +1334,7 @@ public final class MainActivity extends Workspace {
         // Off screen, queued runs go to the foreground service (HeadlessRunner) once this window is idle; on screen
         // they run here, but never while a headless run is going (it holds the shared claim): wait for it.
         if (!visible) {
-            if (!running && idle() && pendingRun == null) {
+            if (!automationRunning() && idle() && pendingRun == null) {
                 HeadlessRunner.release("app");
                 PocketService.runAutomations(this);
             } else
@@ -831,10 +1350,17 @@ public final class MainActivity extends Workspace {
             retryAutomations();
             return;
         }
-        // One at a time, never over a running reply / engine job / anything already waiting to be sent.
-        // A running reply re-drains from onRunEndedForAutomations(); the 5 s retry covers everything else.
-        if (running || !idle() || booting || pendingRun != null || pendingSubmit != null || !queued.isEmpty()
-                || !unsent.isEmpty() || VoiceCall.active != null) {
+        // One automation at a time, never over an engine job or anything already waiting to be sent. Chats of the
+        // user's own keep running: the automation runs beside them, in its own conversation (waiting only when that
+        // conversation itself is still answering). A run's end re-drains (onRunEndedForAutomations); the 5 s retry
+        // covers everything else.
+        String autoProject = auto.optString("project", "").trim();
+        String autoTarget = autoProject.isEmpty() || !Project.valid(autoProject) ? SCRATCH : autoProject;
+        String autoChat = "new".equals(auto.optString("runsIn", "same")) ? "" : auto.optString("chat", "");
+        boolean autoAside = watchingLive(autoTarget, autoChat);
+        if (automationRunning() || !idle() || booting || pendingRun != null || pendingSubmit != null
+                || (!autoAside && (!queued.isEmpty() || !unsent.isEmpty())) || VoiceCall.active != null
+                || (!autoChat.isEmpty() && runs.containsKey(key(autoTarget, autoChat)))) {
             retryAutomations();
             return;
         }
@@ -848,13 +1374,17 @@ public final class MainActivity extends Workspace {
             return;
         }
         // Don't wipe what the user is typing: opening the automation's conversation replaces the composer.
-        if (composer != null && ((resumed && composer.hasFocus()) || composer.getText().length() > 0)) {
+        if (!autoAside && composer != null && ((resumed && composer.hasFocus()) || composer.getText().length() > 0)) {
             String k = id + "@" + due;
             if (!k.equals(autoWaitTipped)) {
                 autoWaitTipped = k;
                 tip("Automation \u201c" + auto.optString("name", "Automation") + "\u201d runs when you send or clear your message");
             }
             retryAutomations();
+            return;
+        }
+        if (autoAside && !canAside(autoTarget, autoChat, auto.optString("prompt", "").trim())) {
+            retryAutomations(); // a Co mode team or a command needs the screen: after the chat on screen finishes
             return;
         }
         String name = auto.optString("name", "Automation");
@@ -873,7 +1403,7 @@ public final class MainActivity extends Workspace {
         } catch (RuntimeException e) {
             started = false;
         }
-        if (started || (!running && idle())) {
+        if (started || (idle() && !automationRunning())) {
             // recorded into its conversation (or it can't start at all: don't block the queue on it)
             AutomationQueue.remove(this, id, due);
             if (!started)
@@ -1377,7 +1907,7 @@ public final class MainActivity extends Workspace {
         oneLine(t);
         r.addView(t, weight(0, 37));
         gap(r, 10);
-        boolean live = running && k.equals(runKey);
+        boolean live = runs.containsKey(k); // every chat that is running shows it, not only the open one
         if (live) {
             ProgressBar p = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
             r.addView(p, lp(14, 14));
@@ -1719,6 +2249,13 @@ public final class MainActivity extends Workspace {
                 chatTitle = String.valueOf(value);
             if (current && "pinned".equals(field))
                 chatPinned = (Boolean) value;
+            ChatRun live = runs.get(key(f.getParentFile().getParentFile().getName(), f.getName()));
+            if (live != null && !shown(live)) { // its run saves the chat when it ends: give it the change too
+                if ("title".equals(field))
+                    live.chatTitle = String.valueOf(value);
+                if ("pinned".equals(field))
+                    live.chatPinned = (Boolean) value;
+            }
             JSONObject o = f.isFile() ? new JSONObject(Project.read(f)) : new JSONObject();
             o.put(field, value);
             Project.write(f, o.toString());
@@ -1728,8 +2265,15 @@ public final class MainActivity extends Workspace {
         }
     }
     void deleteChat(String projectName, String file) {
-        if (running && key(projectName, file).equals(runKey)) {
-            afterStop(() -> deleteChat(projectName, file));
+        ChatRun live = runs.get(key(projectName, file));
+        if (live != null) {
+            if (shown(live))
+                afterStop(() -> deleteChat(projectName, file));
+            else { // not on screen: stop it, then delete once it has ended
+                live.after.clear();
+                stopRun(live);
+                MAIN_HANDLER.postDelayed(() -> deleteChat(projectName, file), 600);
+            }
             return;
         }
         try {
@@ -1894,6 +2438,7 @@ public final class MainActivity extends Workspace {
     }
     void resetChat() {
         persistDraft();
+        stashShown(); // a live run keeps this conversation's state while another one is shown
         draftFor = null; // the next render loads the draft of whatever chat this becomes
         messages = new JSONArray();
         ctxTokens = 0;
@@ -2110,10 +2655,14 @@ public final class MainActivity extends Workspace {
         int want = co.live && tab == AGENT ? 1 : 0;
         if (want != coRows)
             fillCoSlot();
-        if (co.live && running) {
-            hideThinking(); // the Co status row above the composer shows the live state
+        ChatRun r = runs.get(co.chatKey);
+        if (co.live && r != null) {
+            if (shown(r))
+                hideThinking(); // the Co status row above the composer shows the live state
             String retry = co.retryLine();
-            PocketService.update(this, "Co mode · " + co.title, retry.isEmpty() ? co.summary() : retry);
+            r.title = "Co mode · " + co.title;
+            r.status = retry.isEmpty() ? co.summary() : retry;
+            serviceUpdate();
         }
     }
     /** Coordinator narration: a normal assistant message in the conversation the run belongs to. */
@@ -2125,11 +2674,19 @@ public final class MainActivity extends Workspace {
                 saveChat();
             } else
                 appendToChatFile(runProject, runChat, "assistant", clean);
-            if (!resumed)
-                PocketService.update(this, "Co mode", CoMode.firstLine(clean.replace("*", "")));
+            ChatRun r = runs.get(key(runProject, runChat));
+            if (!resumed && r != null) {
+                r.status = CoMode.firstLine(clean.replace("*", ""));
+                serviceUpdate();
+            }
         });
     }
     void appendToChatFile(String projectName, String chat, String role, String text) {
+        ChatRun live = runs.get(key(projectName, chat));
+        if (live != null) { // its run keeps the chat and saves it when it ends
+            rec(live, role, text);
+            return;
+        }
         try {
             File f = Project.child(new File(new File(projects, projectName), "chats"), chat);
             JSONObject o = f.isFile() ? new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"))
@@ -2216,15 +2773,12 @@ public final class MainActivity extends Workspace {
     final Object approvalLock = new Object();
     /** Co mode members' permission requests: policy first; "ask" goes to the normal approval card, one at a time. */
     boolean coPermission(String who, JSONObject event, File dir) {
+        ChatRun r = coRun;
+        if (r == null)
+            return false;
         if ("form".equals(event.optString("type"))) {
             synchronized (approvalLock) {
-                File old = currentBrain;
-                currentBrain = dir;
-                try {
-                    return form(event);
-                } finally {
-                    currentBrain = old;
-                }
+                return form(r, event, dir);
             }
         }
         JSONArray items = event.optJSONArray("resources");
@@ -2232,26 +2786,22 @@ public final class MainActivity extends Workspace {
             return true; // the member's own mid-turn board post (post.sh) needs no approval
         StringBuilder text = new StringBuilder();
         for (int i = 0; items != null && i < items.length(); i++) text.append(items.optString(i)).append('\n');
-        int d = policy.decide(event.optString("action"), text.toString().trim(), dir);
+        int d = policyOf(r).decide(event.optString("action"), text.toString().trim(), dir);
         if (d == Policy.ALLOW)
             return true;
         if (d == Policy.DENY)
             return false;
         synchronized (approvalLock) {
-            File old = currentBrain;
-            currentBrain = dir;
-            try {
-                return permission(event);
-            } finally {
-                currentBrain = old;
-            }
+            return permission(r, event, dir);
         }
     }
     void stopCo() {
         CoMode co = CoMode.current;
         if (co == null || !co.live)
             return;
-        engine.cancel();
+        Engine e = co.engine;
+        if (e != null)
+            e.cancel();
         co.stop();
     }
     static String coCommand(String text) {
@@ -2277,6 +2827,22 @@ public final class MainActivity extends Workspace {
         }
         if (!idle(() -> startCo(text)))
             return;
+        CoMode other = CoMode.current;
+        if (other != null && other.live && project != null) {
+            // Co mode runs one team at a time: this one starts in its conversation when the other one ends
+            if (chatName.isEmpty())
+                chatName = System.currentTimeMillis() + ".json";
+            if (composer != null)
+                composer.setText("");
+            draft = "";
+            hideIme();
+            record("note", "Co mode starts here when the Co mode run in \u201c" + chatTitleOf(other.runProject,
+                    other.runChat) + "\u201d finishes.");
+            saveChat();
+            FollowUps.add(this, project.root.getName(), chatName, text);
+            render();
+            return;
+        }
         if (!online) {
             // Engine still starting: send as soon as it is up, without a status row.
             pendingSubmit = text;
@@ -2308,9 +2874,7 @@ public final class MainActivity extends Workspace {
         saveChat();
         prompted = 0;
         String runProject = project.root.getName(), runChat = chatName;
-        runKey = key(runProject, runChat);
-        lastRunProject = runProject;
-        lastRunChat = runChat;
+        String runKey = key(runProject, runChat);
         // Follow-ups in a sticky Co mode conversation: give the team the recent conversation as context.
         String task = goal;
         StringBuilder earlier = new StringBuilder();
@@ -2327,72 +2891,92 @@ public final class MainActivity extends Workspace {
             task = "Earlier in this conversation (context only):\n\n" + CoMode.clip(earlier.toString().trim(), 6000)
                     + "\n\nNew request from the user:\n" + goal;
         CoMode co = new CoMode(this, dir, project.stage, task, runKey, runProject, runChat);
-        markRun("co", runProject, runChat, dir.getName(), task, false);
+        markRun("co", runProject, runChat, dir.getName(), task, false, "");
         runCo(co, runProject, runChat, false);
     }
     /** Runs (or, after an app restart, resumes) a Co mode run on a worker thread and finishes it in the chat. */
     void runCo(CoMode co, String runProject, String runChat, boolean resume) {
-        runKey = key(runProject, runChat);
-        lastRunProject = runProject;
-        lastRunChat = runChat;
+        ChatRun r = beginRun("co");
+        r.title = "Co mode";
+        r.name = co.title;
+        r.status = "Planning…";
+        r.engine = engine.fork();
+        co.engine = r.engine;
+        co.policy = r.policy;
+        coRun = r;
         CoMode.current = co;
         co.listeners.add(this::onCoChanged);
-        running = true;
         liveProgress = "";
         thinkingText = resume ? "Co mode · resuming…" : "Co mode · planning…";
         render();
-        PocketService.start(this, "Co mode", "Planning…", runProject, runChat);
+        serviceStart(r);
         String[] problem = {""};
         List<String> changes = new ArrayList<>();
-        job("Co mode running…", true, () -> {
+        runPool.execute(() -> {
+            boolean staged = false;
             try {
-                new History(project).snapshot("Before Co mode: " + firstLine(co.title), chatName);
-                project.prepare();
+                r.engine.ready();
+                new History(r.proj).snapshot("Before Co mode: " + firstLine(co.title), runChat);
+                stageIn(r.proj);
+                staged = true;
                 if (resume)
                     co.resumeBlocking();
                 else
                     co.runBlocking();
             } catch (Exception e) {
-                problem[0] = co.stopped ? "Co mode stopped." : redact(message(e));
+                problem[0] = co.stopped ? "Co mode stopped." : redact(r, message(e));
                 if (!co.stopped)
                     co.stop();
             }
             try {
-                changes.addAll(project.finish());
+                changes.addAll(staged ? stageOut(r.proj, true) : stageFallback(r.proj, true));
             } catch (Exception e) {
                 try {
-                    project.discard();
+                    if (!stageBusy(r.project))
+                        r.proj.discard();
                 } catch (IOException ignored) {
                 }
             }
-        }, () -> {
-            running = false;
-            boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
-            if (same) {
-                changed = changes;
+            runOnUiThread(() -> {
+                if (coRun == r)
+                    coRun = null;
+                if (isDestroyed()) {
+                    detachedRun(r, problem[0]);
+                    return;
+                }
+                boolean same = shown(r);
+                if (same)
+                    changed = changes;
                 if (!problem[0].isEmpty())
-                    record(problem[0].equals("Co mode stopped.") ? "note" : "error", problem[0]);
-                saveChat();
-            } else if (!problem[0].isEmpty())
-                appendToChatFile(runProject, runChat, "note", problem[0]);
-            if (!(resumed && tab == AGENT && same)) {
-                unread().add(key(runProject, runChat));
-                saveUnread();
-            }
-            runKey = "";
-            clearRun();
-            PocketService.stop(this);
-            if (problem[0].isEmpty())
-                autoTitle(runProject, runChat);
-            if (!automationFinished(runProject, runChat, !problem[0].isEmpty(), problem[0]))
-                alertUser(problem[0].isEmpty() ? "Co mode finished" : "Co mode stopped", co.title, false);
-            if (tab == HOME || tab == AGENT)
-                render();
-            if (!queued.isEmpty() && same) // messages the run could no longer take (it was ending)
-                root.post(this::drainQueue);
-            onRunEndedForAutomations();
+                    rec(r, problem[0].equals("Co mode stopped.") ? "note" : "error", problem[0]);
+                saveRun(r);
+                metas.remove(new File(new File(new File(projects, runProject), "chats"), runChat).getPath());
+                if (!(resumed && tab == AGENT && same)) {
+                    unread().add(key(runProject, runChat));
+                    saveUnread();
+                }
+                List<String> leftQueued = same ? new ArrayList<String>() : new ArrayList<>(r.queued);
+                clearRun(runProject, runChat);
+                endRun(r);
+                if (problem[0].isEmpty())
+                    autoTitle(runProject, runChat);
+                if (!automationFinished(runProject, runChat, !problem[0].isEmpty(), problem[0]))
+                    alertUser(problem[0].isEmpty() ? "Co mode finished" : "Co mode stopped", co.title, false, runProject,
+                            runChat, notifyId(5, r.key));
+                if (tab == HOME || tab == AGENT)
+                    render();
+                if (!queued.isEmpty() && same) // messages the run could no longer take (it was ending)
+                    root.post(this::drainQueue);
+                else if (!leftQueued.isEmpty()) {
+                    for (String s : leftQueued) FollowUps.add(this, runProject, runChat, s);
+                }
+                drainFollowUps(); // a Co mode run that waited for this one
+                onRunEndedForAutomations();
+            });
         });
     }
+    /** The live Co mode run (Co mode runs one at a time); its members ask for approvals in its chat. */
+    volatile ChatRun coRun;
     // ------------------------------------------------------------------ CONTEXT USAGE + COMPACTION
     long ctxTokens;
     ContextChip ctxView;
@@ -2407,11 +2991,14 @@ public final class MainActivity extends Workspace {
     /** Co mode: the coordinator's session context drives the ring of the chat that started the run. */
     void coContext(String runProject, String runChat, long used) {
         runOnUiThread(() -> {
-            if (project == null || !project.root.getName().equals(runProject) || !chatName.equals(runChat))
-                return;
-            ctxTokens = used;
-            if (ctxView != null)
-                ctxView.refresh();
+            ChatRun r = runs.get(key(runProject, runChat));
+            if (r != null)
+                ctx(r, used);
+            else if (project != null && project.root.getName().equals(runProject) && chatName.equals(runChat)) {
+                ctxTokens = used;
+                if (ctxView != null)
+                    ctxView.refresh();
+            }
         });
     }
     static long contextOf(JSONObject stepFinish) {
@@ -2540,24 +3127,30 @@ public final class MainActivity extends Workspace {
             tip("Nothing to compact yet");
             return;
         }
-        String runProject = project.root.getName(), runChat = chatName;
         String prev = session;
         String ask = "Summarize this conversation so far so that it can continue in a fresh context without losing "
                 + "anything important: the user's goals and preferences, decisions made, files created or changed (with "
                 + "paths), commands and results that matter, open problems and the next steps. Be complete but compact. "
                 + "Use Markdown bullet points. Do not call tools; reply with the summary only.";
         String prompt = prev.isEmpty() ? ask + "\n\nConversation:\n" + transcript() : ask;
-        runKey = key(runProject, runChat);
-        running = true;
+        ChatRun r = beginRun("compact");
+        r.title = "Compacting\u2026";
+        r.name = chatTitle;
+        r.engine = engine.fork();
         liveProgress = "";
         thinkingText = "Compacting conversation…";
         render();
+        serviceStart(r);
+        File brain = Artifacts.brain(chats(), r.chat);
         StringBuilder summary = new StringBuilder();
         String[] err = {""};
-        job("Compacting…", true, () -> {
+        runPool.execute(() -> {
+            boolean staged = false;
             try {
-                project.prepare();
-                engine.ask(project, settings, prompt, prev, true, null, Artifacts.brain(chats(), runChat), ev -> false, line -> {
+                r.engine.ready();
+                stageIn(r.proj);
+                staged = true;
+                r.engine.ask(r.proj, r.settings, prompt, prev, true, null, brain, ev -> false, line -> {
                     try {
                         JSONObject e = new JSONObject(line);
                         JSONObject part = e.optJSONObject("part");
@@ -2575,28 +3168,40 @@ public final class MainActivity extends Workspace {
                     err[0] = message(e);
             }
             try {
-                project.discard();
+                if (staged)
+                    stageOut(r.proj, false);
+                else
+                    stageFallback(r.proj, false);
             } catch (IOException ignored) {
             }
-        }, () -> {
-            running = false;
-            runKey = "";
-            boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
-            if (same) {
-                String s = redact(summary.toString().trim());
+            runOnUiThread(() -> {
+                String s = redact(r, summary.toString().trim());
                 if (!s.isEmpty() && err[0].isEmpty()) {
-                    record("compact", s);
-                    session = "";
+                    rec(r, "compact", s);
+                    sess(r, "");
                     // the next turn starts with the summary plus the agent's own instructions and tools
-                    ctxTokens = Prefs.num("ctx.base", 4000) + estTokens(s);
+                    if (shown(r))
+                        ctxTokens = Prefs.num("ctx.base", 4000) + estTokens(s);
+                    else
+                        r.ctxTokens = Prefs.num("ctx.base", 4000) + estTokens(s);
                 } else
-                    record("note", "Couldn’t compact the conversation" + (err[0].isEmpty() ? "" : ": " + firstLine(redact(err[0]))));
-                saveChat();
-            }
-            if (tab == AGENT || tab == HOME)
-                render();
-            root.post(this::drainPending);
-            onRunEndedForAutomations();
+                    rec(r, "note", "Couldn’t compact the conversation" + (err[0].isEmpty() ? "" : ": " + firstLine(redact(r, err[0]))));
+                saveRun(r);
+                boolean same = shown(r);
+                List<String> leftQueued = same ? new ArrayList<String>() : new ArrayList<>(r.queued);
+                endRun(r);
+                if (isDestroyed())
+                    return;
+                if (tab == AGENT || tab == HOME)
+                    render();
+                if (same && !queued.isEmpty())
+                    root.post(this::drainQueue);
+                else if (!leftQueued.isEmpty())
+                    root.post(() -> continueAside(r.project, r.chat, new ArrayList<String>(), leftQueued));
+                else
+                    root.post(this::drainPending);
+                onRunEndedForAutomations();
+            });
         });
     }
     /** collapsed "Conversation compacted" divider that expands to the summary. */
@@ -2713,6 +3318,9 @@ public final class MainActivity extends Workspace {
                     saveChat();
                 } else
                     try {
+                        ChatRun live = runs.get(key(runProject, runChat));
+                        if (live != null && live.chatTitle.isEmpty())
+                            live.chatTitle = t; // its run saves the chat when it ends
                         JSONObject o = new JSONObject(Project.read(f));
                         if (!o.optString("title", "").isEmpty())
                             return;
@@ -2836,6 +3444,10 @@ public final class MainActivity extends Workspace {
             if (approval != null && !approval.answer.isDone())
                 stream.addView(approvalCard(approval), margin(F, W, 0, 6, 0, 6));
             showThinking();
+            if (shownRun != null) // its tools that are still running (it may have run while another chat was open)
+                for (Map.Entry<String, Object[]> t : new ArrayList<>(shownRun.tools.entrySet()))
+                    liveTool(t.getKey(), (String) t.getValue()[0], (String) t.getValue()[1], (String) t.getValue()[2],
+                            (Long) t.getValue()[3]);
         }
     }
     LinearLayout.LayoutParams queuedParams() {
@@ -2862,7 +3474,7 @@ public final class MainActivity extends Workspace {
                 queued.add(0, s);
             }
             if (running)
-                engine.cancel();
+                stopRun(shownRun);
             else
                 drainQueue();
         });
@@ -3432,7 +4044,7 @@ public final class MainActivity extends Workspace {
             TextView n = label(text, ts(13), muted());
             rr.addView(n, weight(0, W));
             gap(rr, 10);
-            boolean pending = !prefs.getString(RUN, "").isEmpty();
+            boolean pending = project != null && resumable(project.root.getName(), chatName);
             if (pending)
                 rr.addView(primary("Resume", () -> resumeInterrupted(true)));
             addToStream(rr, margin(F, W, 0, 6, 0, 10));
@@ -3757,18 +4369,16 @@ public final class MainActivity extends Workspace {
         }
     }
     int msgIndex = -1;
-    final List<Runnable> afterRunQueue = new ArrayList<>();
-    /** Runs fn once the current agent run has ended (immediately when nothing runs). */
+    /** Runs fn once the run of the chat on screen has ended (immediately when it has none). */
     void afterRun(Runnable fn) {
-        if (!running) { fn.run(); return; }
-        afterRunQueue.add(fn);
+        if (shownRun == null) { fn.run(); return; }
+        shownRun.after.add(fn);
     }
-    /** Stops the current run, then runs fn: actions on a chat never get blocked by "stop first". */
+    /** Stops the run of the chat on screen, then runs fn: actions on a chat never get blocked by "stop first". */
     void afterStop(Runnable fn) {
-        if (!running) { fn.run(); return; }
-        afterRunQueue.add(fn);
-        engine.cancel();
-        setThinking("Stopping…");
+        if (shownRun == null) { fn.run(); return; }
+        shownRun.after.add(fn);
+        stopRun(shownRun);
     }
     JSONArray before(int idx) {
         JSONArray out = new JSONArray();
@@ -4596,8 +5206,12 @@ public final class MainActivity extends Workspace {
         thinkingText = text;
         if (VoiceCall.active != null)
             VoiceCall.active.onProgress(liveProgress.isEmpty() ? text : liveProgress);
-        if (running && !(CoMode.current != null && CoMode.current.live))
-            PocketService.update(this, "Responding…", liveProgress.isEmpty() ? text : liveProgress);
+        ChatRun r = shownRun;
+        if (r != null) {
+            r.status = liveProgress.isEmpty() ? text : liveProgress;
+            if (!"co".equals(r.kind))
+                serviceUpdate();
+        }
         if (thinking != null)
             thinking.setText(Prefs.knowledgeWork() && !liveProgress.isEmpty() ? liveProgress : text);
     }
@@ -4747,7 +5361,7 @@ public final class MainActivity extends Workspace {
             }
         }
         gap(bar, 8);
-        boolean live = running && (home || key(project.root.getName(), chatName).equals(runKey));
+        boolean live = !home && running; // Home's composer always starts a new chat, beside any running ones
         View send = live ? ag("stopSquare", 0xff111114, 13) : ag("arrowUp", 0xff111114, 17);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
@@ -4755,10 +5369,9 @@ public final class MainActivity extends Workspace {
         send.setBackground(circle);
         send.setContentDescription(live ? "Stop" : "Send message");
         send.setOnClickListener(v -> {
-            if (live && composer.getText().toString().trim().isEmpty()) {
-                engine.cancel();
-                setThinking("Stopping…");
-            } else
+            if (live && composer.getText().toString().trim().isEmpty())
+                stopRun(shownRun); // this chat's run only
+            else
                 submit();
         });
         sendButton = send;
@@ -5274,6 +5887,13 @@ public final class MainActivity extends Workspace {
         resetChat();
     }
     void readChat(String name) {
+        ChatRun live = runs.get(key(project.root.getName(), name));
+        if (live != null) { // a live run keeps this conversation (newer than its file)
+            resetChat();
+            restoreShown(live);
+            prefs.edit().putString("chat/" + project.root.getName(), name).apply();
+            return;
+        }
         try {
             JSONObject o = new JSONObject(new String(
                     java.nio.file.Files.readAllBytes(Project.child(chats(), name).toPath()), "UTF-8"));
@@ -5302,31 +5922,37 @@ public final class MainActivity extends Workspace {
         try {
             if (chatName.isEmpty())
                 chatName = System.currentTimeMillis() + ".json";
-            File f = Project.child(chats(), chatName);
-            // the agent moved this chat to another project (owlbit_chat_move): keep saving it there
-            File moved = new File(chats(), chatName.replace(".json", "") + ".moved");
-            if (moved.isFile()) {
-                String to = new String(readAll(new FileInputStream(moved)), "UTF-8").trim();
-                if (Project.valid(to))
-                    f = Project.child(new File(new File(projects, to), "chats"), chatName);
-            }
-            long p = prompted;
-            if (p == 0 && f.isFile())
-                p = meta(f).prompted;
-            JSONObject o = new JSONObject();
-            if (!chatTitle.isEmpty())
-                o.put("title", chatTitle);
-            if (coSticky)
-                o.put("co", true);
-            if (!chatAutomation.isEmpty())
-                o.put("automation", chatAutomation);
-            o.put("pinned", chatPinned).put("prompted", p == 0 ? System.currentTimeMillis() : p)
-                    .put("preset", policy.override).put("session", session).put("ctx", ctxTokens).put("messages", messages);
-            Project.write(f, o.toString());
+            writeChat(chats(), chatName, chatTitle, coSticky, chatAutomation, chatPinned, prompted, policy.override,
+                    session, ctxTokens, messages);
             prefs.edit().putString("chat/" + project.root.getName(), chatName).apply();
         } catch (Exception e) {
             tip("Couldn’t save chat");
         }
+    }
+    /** Writes one conversation file (where the agent moved it, when it did). */
+    void writeChat(File chatsDir, String name, String title, boolean co, String automation, boolean pinned,
+            long promptedAt, String preset, String sid, long ctx, JSONArray msgs) throws Exception {
+        File f = Project.child(chatsDir, name);
+        // the agent moved this chat to another project (owlbit_chat_move): keep saving it there
+        File moved = new File(chatsDir, name.replace(".json", "") + ".moved");
+        if (moved.isFile()) {
+            String to = new String(readAll(new FileInputStream(moved)), "UTF-8").trim();
+            if (Project.valid(to))
+                f = Project.child(new File(new File(projects, to), "chats"), name);
+        }
+        long p = promptedAt;
+        if (p == 0 && f.isFile())
+            p = meta(f).prompted;
+        JSONObject o = new JSONObject();
+        if (!title.isEmpty())
+            o.put("title", title);
+        if (co)
+            o.put("co", true);
+        if (!automation.isEmpty())
+            o.put("automation", automation);
+        o.put("pinned", pinned).put("prompted", p == 0 ? System.currentTimeMillis() : p)
+                .put("preset", preset).put("session", sid).put("ctx", ctx).put("messages", msgs);
+        Project.write(f, o.toString());
     }
     @Override
     void onRejected() {
@@ -5362,8 +5988,11 @@ public final class MainActivity extends Workspace {
         scrollDown();
     }
     String redact(String s) {
-        String clean = settings.key.isEmpty() ? s : s.replace(settings.key, "[hidden]");
-        String path = project.stage.getAbsolutePath();
+        return redactWith(settings.key, project.stage, s);
+    }
+    static String redactWith(String key, File stage, String s) {
+        String clean = key == null || key.isEmpty() ? s : s.replace(key, "[hidden]");
+        String path = stage.getAbsolutePath();
         String alias = path.replace("/data/user/0/", "/data/data/");
         return clean.replace(path + "/", "").replace(alias + "/", "").replace(path, ".").replace(alias, ".");
     }
@@ -5380,19 +6009,7 @@ public final class MainActivity extends Workspace {
             return;
         }
         hideIme(); // after sending, the reply gets the whole screen
-        if (tab == HOME) {
-            if (running) {
-                composer.setText("");
-                draft = "";
-                afterRun(() -> {
-                    draft = text;
-                    tab = HOME;
-                    render();
-                    submit();
-                });
-                tip("Starts when the current task finishes");
-                return;
-            }
+        if (tab == HOME) { // a new chat starts right away, beside any chats that are running
             String target = prefs.getString("ag.homeProject", project.root.getName());
             if (!new File(projects, target).isDirectory())
                 target = SCRATCH;
@@ -5444,8 +6061,7 @@ public final class MainActivity extends Workspace {
                 return;
             if ("now".equals(Prefs.str(Prefs.QUEUE, "steer"))) {
                 queued.add(0, text);
-                engine.cancel();
-                setThinking("Stopping…");
+                stopRun(shownRun);
             } else
                 queued.add(text);
             render();
@@ -5460,13 +6076,14 @@ public final class MainActivity extends Workspace {
      */
     boolean steerNow(String text) {
         if (!"steer".equals(Prefs.str(Prefs.QUEUE, "steer")) || text.isEmpty() || text.startsWith("/")
-                || !uploads.isEmpty() || project == null || !key(project.root.getName(), chatName).equals(runKey))
+                || !uploads.isEmpty() || project == null || shownRun == null)
             return false;
+        ChatRun r = shownRun;
         CoMode co = CoMode.current;
-        if (co != null && co.live && co.chatKey.equals(runKey)) {
+        if (co != null && co.live && co.chatKey.equals(r.key)) {
             if (!co.userMessage(text))
                 return false;
-        } else if (!steerable || !engine.steer(text))
+        } else if (!r.steerable || r.engine == null || !r.engine.steer(text))
             return false;
         mentions.clear();
         append("user", text);
@@ -5565,6 +6182,8 @@ public final class MainActivity extends Workspace {
         submitText(PROCEED);
     }
     void drainQueue() {
+        if (running) // this chat answers again already: the rest waits for that turn
+            return;
         if (!unsent.isEmpty() && !busy) {
             unsentNow = unsent.remove(0);
             submitText(unsentNow);
@@ -5610,10 +6229,18 @@ public final class MainActivity extends Workspace {
         }
     }
 
-    // Called on the engine worker. Only the current request ID can receive this decision.
-    boolean permission(JSONObject event) {
+    /** A run's preset: its chat's own, live from the composer chip while that chat is on screen. */
+    Policy policyOf(ChatRun r) {
+        r.policy.override = shown(r) ? policy.override : r.preset;
+        return r.policy;
+    }
+    // Called on the run's engine thread. Only the current request ID can receive this decision.
+    boolean permission(ChatRun r, JSONObject event) {
+        return permission(r, event, r.brain);
+    }
+    boolean permission(ChatRun r, JSONObject event, File brain) {
         if ("form".equals(event.optString("type")))
-            return form(event);
+            return form(r, event, brain);
         String action = event.optString("action");
         JSONArray items = event.optJSONArray("resources");
         if (items == null || items.length() == 0)
@@ -5623,13 +6250,12 @@ public final class MainActivity extends Workspace {
         String details = text.toString().trim();
         if (details.isEmpty())
             return false;
-        File brain = currentBrain;
-        int decision = policy.decide(action, details, brain);
+        int decision = policyOf(r).decide(action, details, brain);
         if (decision == Policy.ALLOW)
             return true;
         if (decision == Policy.DENY)
             return false;
-        if (sessionAllow.contains(action + "\n" + details))
+        if (allowedFor(r, action + "\n" + details))
             return true;
         Approval ap = new Approval();
         ap.action = action;
@@ -5638,10 +6264,21 @@ public final class MainActivity extends Workspace {
                 : action.equals("external_directory")              ? "Allow access outside workspace?"
                 : action.startsWith("web")                         ? "Allow access to this URL?"
                                                                    : "Allow " + action + "?";
-        return await(ap);
+        return await(r, ap);
+    }
+    /** "Allow for this session" answers of the run's chat. */
+    boolean allowedFor(ChatRun r, String what) {
+        java.util.concurrent.FutureTask<Boolean> t = new java.util.concurrent.FutureTask<>(
+                () -> (shown(r) ? sessionAllow : r.sessionAllow).contains(what));
+        runOnUiThread(t);
+        try {
+            return t.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return false;
+        }
     }
     /** Shows the approval/question card in the running chat and blocks the engine thread until it is answered. */
-    boolean await(Approval ap) {
+    boolean await(ChatRun r, Approval ap) {
         String details = ap.details;
         ap.answer = new java.util.concurrent.CompletableFuture<>();
         runOnUiThread(() -> {
@@ -5649,13 +6286,17 @@ public final class MainActivity extends Workspace {
                 ap.answer.complete(false);
                 return;
             }
-            approval = ap;
-            setThinking("Waiting for approval…");
-            if (stream != null && tab == AGENT && key(project.root.getName(), chatName).equals(runKey)) {
+            if (shown(r))
+                approval = ap;
+            else
+                r.approval = ap; // shown when its chat is opened
+            think(r, "Waiting for approval…");
+            if (shown(r) && stream != null && tab == AGENT) {
                 addToStream(approvalCard(ap), margin(F, W, 0, 6, 0, 6));
                 scrollDown();
             }
-            alertUser("Approval needed", ap.title + "  " + firstLine(details), true);
+            alertUser("Approval needed", ap.title + "  " + firstLine(details), true, r.project, r.chat,
+                    notifyId(6, r.key));
         });
         Engine.HOLDS.incrementAndGet(); // the user thinking is not a dead run
         try {
@@ -5668,7 +6309,9 @@ public final class MainActivity extends Workspace {
             runOnUiThread(() -> {
                 if (approval == ap)
                     approval = null;
-                setThinking("Working…");
+                if (r.approval == ap)
+                    r.approval = null;
+                think(r, "Working…");
             });
         }
     }
@@ -5677,7 +6320,7 @@ public final class MainActivity extends Workspace {
      * answer them automatically; Deny skips); everything else (the question tool…) becomes an interactive card.
      * Returns true with event["answer"] set, or false to skip the form (the run continues, no failure).
      */
-    boolean form(JSONObject event) {
+    boolean form(ChatRun r, JSONObject event, File brain) {
         JSONArray fields = event.optJSONArray("fields");
         if (fields == null || fields.length() == 0)
             return false;
@@ -5685,7 +6328,7 @@ public final class MainActivity extends Workspace {
         String kind = meta == null ? "" : meta.optString("kind", "");
         try {
             if (kind.startsWith("websearch")) {
-                int d = policy.decide("websearch", "*", currentBrain);
+                int d = policyOf(r).decide("websearch", "*", brain);
                 if (d == Policy.DENY)
                     return false;
                 if (d == Policy.ALLOW) {
@@ -5709,7 +6352,7 @@ public final class MainActivity extends Workspace {
                     d.append(f.optString("description", f.optString("title", f.optString("key")))).append('\n');
             }
             ap.details = d.toString().trim();
-            if (!await(ap) || ap.result == null)
+            if (!await(r, ap) || ap.result == null)
                 return false;
             event.put("answer", ap.result);
             return true;
@@ -6526,17 +7169,9 @@ public final class MainActivity extends Workspace {
             return;
         pinned = true;
         hideIme();
-        boolean planFlag = false;
-        String body = text;
-        if (body.startsWith("/plan")) {
-            planFlag = true;
-            body = body.substring(5).trim();
-            if (body.isEmpty())
-                body = "Research the project and write an implementation plan for the next step.";
-        } else if (body.startsWith("/browser")) {
-            body = "Use the built-in browser (browser_* tools) and websearch to work on the web as needed for this task.\n\n"
-                    + body.substring(8).trim();
-        }
+        String[] tb = turnBody(text);
+        boolean planFlag = !tb[0].isEmpty();
+        String body = tb[1];
         if (draftFor != null) { // the composer's text was sent (drop its saved draft) or is still unsent there (keep it)
             String typed = composer != null ? composer.getText().toString() : draft;
             storeDraft(draftFor, typed.trim().equals(text.trim()) ? "" : typed);
@@ -6562,11 +7197,7 @@ public final class MainActivity extends Workspace {
             if (!t.isEmpty())
                 prompt.append("Context from earlier in this conversation:\n").append(t).append("\n---\n\n");
         }
-        if (!autoHeader.isEmpty() && text.equals(autoHeaderFor)) { // the automation run's prompt (engine only)
-            if (System.currentTimeMillis() - autoHeaderAt < 30 * 60_000L)
-                prompt.append(autoHeader);
-            autoHeader = autoHeaderFor = "";
-        }
+        boolean auto = takeAutoHeader(text, prompt);
         prompt.append(body);
         for (String m : mentions)
             if (text.contains("@" + m))
@@ -6598,51 +7229,185 @@ public final class MainActivity extends Workspace {
             record("user", shown.toString());
         // the message the "before this turn" version of the files belongs to (for Restore)
         final JSONObject snapFor = resuming ? null : messages.optJSONObject(messages.length() - 1);
-        final Project snapProject = project;
-        final String snapChat = chatName, snapLabel = firstLine(text);
         prompted = System.currentTimeMillis();
         saveChat();
         prompted = 0;
+        ChatRun r = beginRun("chat");
+        r.brain = brain;
+        r.artifacts = art;
+        if (auto || autoStarting)
+            markAutomation(r);
+        autoStarting = false;
+        startTurn(r, text, prompt.toString(), planFlag, copies, snapFor);
+    }
+    /** {plan flag ("1" or ""), the prompt body}: /plan and /browser become instructions for the agent. */
+    static String[] turnBody(String text) {
+        boolean planFlag = false;
+        String body = text;
+        if (body.startsWith("/plan")) {
+            planFlag = true;
+            body = body.substring(5).trim();
+            if (body.isEmpty())
+                body = "Research the project and write an implementation plan for the next step.";
+        } else if (body.startsWith("/browser")) {
+            body = "Use the built-in browser (browser_* tools) and websearch to work on the web as needed for this task.\n\n"
+                    + body.substring(8).trim();
+        }
+        return new String[] {planFlag ? "1" : "", body};
+    }
+    /** The automation run's header goes in front of its prompt (engine only); true when this is that prompt. */
+    boolean takeAutoHeader(String text, StringBuilder prompt) {
+        if (autoHeader.isEmpty() || !text.equals(autoHeaderFor))
+            return false;
+        if (System.currentTimeMillis() - autoHeaderAt < 30 * 60_000L)
+            prompt.append(autoHeader);
+        autoHeader = autoHeaderFor = "";
+        return true;
+    }
+    /**
+     * Sends a message in a conversation that is not on screen (an automation, a reply from a notification or the
+     * next queued message while the user works in another live chat): it runs there in the background like a turn
+     * sent from its own screen. {@code bubble} false = the message is on screen already (a steered message the last
+     * turn could not take, or a resumed turn with its note). Null when it could not start.
+     */
+    ChatRun sendAside(String name, String chat, String text, String title, String note, String automation,
+            boolean bubble, String sessionOverride) {
+        try {
+            Project p = project != null && project.root.getName().equals(name) ? project : new Project(projects, name);
+            File dir = new File(p.root, "chats");
+            Project.mkdir(dir);
+            if (chat == null || chat.isEmpty())
+                chat = System.currentTimeMillis() + ".json";
+            if (runs.containsKey(key(name, chat)))
+                return null;
+            File f = Project.child(dir, chat);
+            JSONObject o = f.isFile()
+                    ? new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"))
+                    : new JSONObject();
+            if (p.pending() && !stageBusy(name)) { // like a message sent on screen: the earlier edits are kept
+                p.accept();
+                if (project != null && project.root.getName().equals(name))
+                    changed = new ArrayList<>();
+            }
+            ChatRun r = new ChatRun("chat", p, chat, policy, settings);
+            JSONArray msgs = o.optJSONArray("messages");
+            r.messages = msgs == null ? new JSONArray() : msgs;
+            r.session = sessionOverride != null && !sessionOverride.isEmpty() ? sessionOverride : o.optString("session");
+            r.ctxTokens = o.optLong("ctx", 0);
+            r.chatTitle = o.optString("title", title == null ? "" : title);
+            r.chatAutomation = automation != null && !automation.isEmpty() ? automation : o.optString("automation", "");
+            r.coSticky = o.optBoolean("co", false);
+            r.chatPinned = o.optBoolean("pinned");
+            r.preset = o.optString("preset", "");
+            r.policy.override = r.preset;
+            if (note != null && !note.isEmpty())
+                recordInto(r.messages, "note", note, 0, 0);
+            String[] tb = turnBody(text);
+            StringBuilder prompt = new StringBuilder();
+            if (r.session.isEmpty() && r.messages.length() > 0) {
+                String t = transcript(r.messages);
+                if (!t.isEmpty())
+                    prompt.append("Context from earlier in this conversation:\n").append(t).append("\n---\n\n");
+            }
+            boolean auto = takeAutoHeader(text, prompt);
+            prompt.append(tb[1]);
+            if (bubble)
+                recordInto(r.messages, "user", text, 0, 0);
+            JSONObject snapFor = bubble ? r.messages.optJSONObject(r.messages.length() - 1) : null;
+            r.brain = Artifacts.brain(dir, chat);
+            r.brain.mkdirs();
+            Artifacts made = new Artifacts(this, r.brain);
+            made.onCommentsChanged = this::render;
+            r.artifacts = made;
+            writeChat(dir, chat, r.chatTitle, r.coSticky, r.chatAutomation, r.chatPinned, System.currentTimeMillis(),
+                    r.preset, r.session, r.ctxTokens, r.messages);
+            metas.remove(f.getPath());
+            runs.put(r.key, r);
+            if (auto || (automation != null && !automation.isEmpty()))
+                markAutomation(r);
+            startTurn(r, text, prompt.toString(), !tb[0].isEmpty(), new ArrayList<File[]>(), snapFor);
+            return r;
+        } catch (Exception e) {
+            tip("Couldn\u2019t send: " + message(e));
+            return null;
+        }
+    }
+    /** Can {@code text} be sent in that conversation without showing it (not a Co mode team, compaction…)? */
+    boolean canAside(String name, String chat, String text) {
+        if (text == null || text.trim().isEmpty() || coCommand(text) != null || text.trim().equals("/compact")
+                || HeadlessRunner.busyIn(name) || !online)
+            return false;
+        if (!settings.custom() && !allowed(settings.id()))
+            return false;
+        if (chat == null || chat.isEmpty())
+            return true;
+        try {
+            File f = Project.child(new File(new File(projects, name), "chats"), chat);
+            if (!f.isFile())
+                return true;
+            JSONObject o = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"));
+            return !o.optBoolean("co", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    /** The user is watching another conversation's live run: a new run elsewhere must not take the screen. */
+    boolean watchingLive(String name, String chat) {
+        return tab == AGENT && running && project != null
+                && !(project.root.getName().equals(name) && chatName.equals(chat == null ? "" : chat));
+    }
+    /** Starts one chat turn of {@code r} on its own thread with its own engine. */
+    void startTurn(ChatRun r, String text, String finalPrompt, boolean readOnly, List<File[]> copies, JSONObject snapFor) {
+        final Project snapProject = r.proj;
+        final String snapChat = r.chat, snapLabel = firstLine(text);
+        final Artifacts art = r.artifacts;
         final Map<String, Long> before = new HashMap<>();
-        for (Artifacts.Item it : art.list()) before.put(it.name, it.updated);
+        if (art != null)
+            for (Artifacts.Item it : art.list()) before.put(it.name, it.updated);
         final Set<String> shownArtifacts = new HashSet<>();
-        String previous = session;
-        boolean readOnly = planFlag;
-        String finalPrompt = prompt.toString();
-        String runProject = project.root.getName(), runChat = chatName;
-        runKey = key(runProject, runChat);
-        markRun("chat", runProject, runChat, "", text, planFlag);
-        running = true;
-        liveProgress = "";
-        thinkingText = readOnly ? "Planning…" : "Thinking…";
+        String previous = sess(r);
+        String runProject = r.project, runChat = r.chat;
+        markRun("chat", runProject, runChat, "", text, readOnly, previous);
+        r.engine = engine.fork();
+        r.title = "Responding\u2026";
+        r.name = titleFrom(text);
+        r.status = "";
+        progress(r, "");
+        if (shown(r))
+            thinkingText = readOnly ? "Planning…" : "Thinking…";
+        else
+            r.thinkingText = readOnly ? "Planning…" : "Thinking…";
         if (Prefs.bool(Prefs.PREVENT_SLEEP, false))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        String brainPath = brain.getAbsolutePath();
+        String brainPath = r.brain.getAbsolutePath();
         String brainAlias = brainPath.replace("/data/user/0/", "/data/data/");
+        File brain = r.brain;
+        Engine.Settings rs = r.settings;
         String[] result = {""};
         List<String> changes = new ArrayList<>();
         boolean[] answered = {false};
         boolean[] sawCompaction = {false};
         boolean[] firstFresh = {previous.isEmpty()};
-        render();
-        lastRunProject = runProject;
-        lastRunChat = runChat;
-        PocketService.start(this, "Responding…", titleFrom(text), runProject, runChat);
+        if (shown(r) || tab == HOME)
+            render();
+        serviceStart(r);
         // like OpenCode: name an untitled conversation right away, in parallel with the reply
-        if (chatTitle.isEmpty() && !text.trim().startsWith("/"))
+        if (titleOf(r).isEmpty() && !text.trim().startsWith("/"))
             titleWith(runProject, runChat, text, "");
         List<String> missed = new ArrayList<>();
-        steerable = true;
-        job(readOnly ? "Planning…" : "Working…", true,
-                ()
-                        -> {
+        r.steerable = true;
+        runPool.execute(() -> {
+                    boolean staged = false;
+                    Engine eng = r.engine;
                     try {
+                        eng.ready();
                         for (File[] cp : copies) {
                             cp[1].getParentFile().mkdirs();
                             java.nio.file.Files.copy(cp[0].toPath(), cp[1].toPath(),
                                     java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                         }
-                        project.prepare();
+                        stageIn(r.proj);
+                        staged = true;
                         String[] seenSession = {previous};
                         java.util.function.Consumer<String> sink = line -> {
                             try {
@@ -6653,9 +7418,9 @@ public final class MainActivity extends Workspace {
                                 JSONObject part = event.optJSONObject("part");
                                 if (!id.isEmpty())
                                     runOnUiThread(() -> {
-                                        if (!id.equals(session))
-                                            runSession(id);
-                                        session = id;
+                                        if (!id.equals(sess(r)))
+                                            runSession(runProject, runChat, id);
+                                        sess(r, id);
                                     });
                                 if ("step_finish".equals(type)) {
                                     policy.usage(event);
@@ -6667,29 +7432,25 @@ public final class MainActivity extends Workspace {
                                         if (base > 800 && base < 60000) Prefs.put("ctx.base", (int) base);
                                     }
                                     if (used > 0)
-                                        runOnUiThread(() -> {
-                                            ctxTokens = used;
-                                            if (ctxView != null)
-                                                ctxView.refresh();
-                                        });
+                                        runOnUiThread(() -> ctx(r, used));
                                 }
                                 if (type.contains("compact") || part != null && part.optString("type").contains("compact")) {
                                     sawCompaction[0] = true;
-                                    runOnUiThread(() -> setThinking("Compacting conversation…"));
+                                    runOnUiThread(() -> think(r, "Compacting conversation…"));
                                 }
                                 if ("reasoning".equals(type) && part != null) {
-                                    String thought = redact(part.optString("text")).trim();
+                                    String thought = redact(r, part.optString("text")).trim();
                                     JSONObject tm = part.optJSONObject("time");
                                     long secs = tm == null ? 0 : Math.max(0, (tm.optLong("end") - tm.optLong("start")) / 1000);
                                     if (!thought.isEmpty())
-                                        runOnUiThread(() -> append("thought", secs + "\n" + thought));
+                                        runOnUiThread(() -> put(r, "thought", secs + "\n" + thought));
                                 } else if ("text".equals(type) && part != null) {
-                                    String answer = redact(part.optString("text")).trim();
+                                    String answer = redact(r, part.optString("text")).trim();
                                     if (!answer.isEmpty()) {
                                         answered[0] = true;
                                         runOnUiThread(() -> {
-                                            append("assistant", answer);
-                                            if (VoiceCall.active != null)
+                                            put(r, "assistant", answer);
+                                            if (shown(r) && VoiceCall.active != null)
                                                 VoiceCall.active.onText(answer);
                                         });
                                     }
@@ -6716,7 +7477,7 @@ public final class MainActivity extends Workspace {
                                         }
                                     }
                                     String tool = part.optString("tool");
-                                    String desc = redact(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
+                                    String desc = redact(r, tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
                                     // the agent made or changed an automation: show it as an editable card in the chat
                                     String autoId = "";
                                     if (error.isEmpty() && state != null && tool.matches("owlbit_automation_(create|update)")) {
@@ -6732,25 +7493,21 @@ public final class MainActivity extends Workspace {
                                             ? rawPath.substring(brainPath.length() + 1)
                                             : rawPath.startsWith(brainAlias + "/") ? rawPath.substring(brainAlias.length() + 1) : "";
                                     runOnUiThread(() -> {
-                                        doneTool(partId);
-                                        toolT0 = t0;
-                                        toolT1 = t1;
-                                        append("tool", desc);
-                                        toolT0 = toolT1 = 0;
+                                        doneToolOf(r, partId);
+                                        putTool(r, desc, t0, t1);
                                         if (!shownAuto.isEmpty())
-                                            append("automation", shownAuto);
-                                        liveProgress = progressLine(tool, desc);
-                                        setThinking("Working…");
-                                        if (!brainFile.isEmpty() && artifacts != null
-                                                && key(project.root.getName(), chatName).equals(key(runProject, runChat))) {
-                                            Artifacts.Item it = artifacts.find(brainFile);
+                                            put(r, "automation", shownAuto);
+                                        progress(r, progressLine(tool, desc));
+                                        think(r, "Working…");
+                                        if (!brainFile.isEmpty() && art != null) {
+                                            Artifacts.Item it = art.find(brainFile);
                                             if (it != null && shownArtifacts.add(it.name))
-                                                append("artifact", it.name);
+                                                put(r, "artifact", it.name);
                                         }
                                     });
                                 } else if ("tool_done".equals(type) && part != null) {
                                     String pid = part.optString("id");
-                                    runOnUiThread(() -> doneTool(pid));
+                                    runOnUiThread(() -> doneToolOf(r, pid));
                                 } else if ("tool_running".equals(type) && part != null) {
                                     JSONObject st = part.optJSONObject("state");
                                     JSONObject in = st == null ? null : st.optJSONObject("input");
@@ -6764,22 +7521,22 @@ public final class MainActivity extends Workspace {
                                         out = out.substring(out.length() - 4000);
                                     JSONObject tm = st == null ? null : st.optJSONObject("time");
                                     long start = tm == null ? 0 : tm.optLong("start", 0);
-                                    String pid = part.optString("id"), shownTarget = redact(target), shownOut = redact(out);
+                                    String pid = part.optString("id"), shownTarget = redact(r, target), shownOut = redact(r, out);
                                     runOnUiThread(() -> {
-                                        liveTool(pid, tool, shownTarget, shownOut, start);
-                                        liveProgress = progressLine(tool, tool + "  " + shownTarget);
-                                        setThinking("Working…");
+                                        liveToolOf(r, pid, tool, shownTarget, shownOut, start);
+                                        progress(r, progressLine(tool, tool + "  " + shownTarget));
+                                        think(r, "Working…");
                                     });
                                 } else if ("error".equals(type) || "retry".equals(type)) {
                                     JSONObject err = event.optJSONObject("error");
                                     long after = err == null ? 0 : err.optLong("retryAfterMs", 0);
                                     if (after > 0) // the gateway's reset time for this model
-                                        Limits.remember(settings.id(), System.currentTimeMillis() + after);
+                                        Limits.remember(rs.id(), System.currentTimeMillis() + after);
                                     String msg =
-                                            redact(err == null ? event.optString("error", "Request failed")
+                                            redact(r, err == null ? event.optString("error", "Request failed")
                                                                : err.optString("message", err.toString()));
                                     if (type.equals("retry"))
-                                        runOnUiThread(() -> setThinking("Retrying · " + msg));
+                                        runOnUiThread(() -> think(r, "Retrying · " + msg));
                                     else
                                         result[0] = msg;
                                 }
@@ -6794,81 +7551,79 @@ public final class MainActivity extends Workspace {
                         String askPrompt = finalPrompt, askSession = previous;
                         for (int attempt = 0;; attempt++) {
                             try {
-                                engine.ask(project, settings, askPrompt, askSession, readOnly, policy, brain,
-                                        this::permission, sink);
+                                eng.ask(r.proj, rs, askPrompt, askSession, readOnly, r.policy, brain,
+                                        ev -> permission(r, ev), sink);
                                 if (!online) { // a run went through: the engine is clearly up
                                     online = true;
                                     diagnostic = "";
                                 }
                             } catch (java.io.IOException io) {
-                                if (engine.isCancelled() || !CoMode.quota(message(io)) || attempt >= Engine.RETRY_WAITS.length)
+                                if (eng.isCancelled() || !CoMode.quota(message(io)) || attempt >= Engine.RETRY_WAITS.length)
                                     throw io;
                                 if (result[0].isEmpty())
-                                    result[0] = redact(message(io));
+                                    result[0] = redact(r, message(io));
                             }
-                            if (attempt >= Engine.RETRY_WAITS.length || engine.isCancelled() || !CoMode.quota(result[0]))
+                            if (attempt >= Engine.RETRY_WAITS.length || eng.isCancelled() || !CoMode.quota(result[0]))
                                 break;
                             {
                                 // the limit resets on the provider's clock: when that is far away, short retries can't help
-                                long at = Limits.resetAt(settings.id());
-                                if (at == 0 && Limits.free(settings.provider, settings.model))
-                                    at = Limits.probe(settings.provider, settings.model);
+                                long at = Limits.resetAt(rs.id());
+                                if (at == 0 && Limits.free(rs.provider, rs.model))
+                                    at = Limits.probe(rs.provider, rs.model);
                                 if (at - System.currentTimeMillis() > 150_000)
                                     break;
                             }
                             int n = attempt + 1;
-                            for (int left = Engine.RETRY_WAITS[attempt]; left > 0 && !engine.isCancelled(); left--) {
+                            for (int left = Engine.RETRY_WAITS[attempt]; left > 0 && !eng.isCancelled(); left--) {
                                 int l = left;
-                                runOnUiThread(() -> {
-                                    String line = "Usage limit · retry " + n + "/" + Engine.RETRY_WAITS.length + " in " + l + "s";
-                                    setThinking(line);
-                                    PocketService.update(this, "Waiting on the usage limit", line);
-                                });
+                                runOnUiThread(() -> think(r, "Usage limit · retry " + n + "/" + Engine.RETRY_WAITS.length
+                                        + " in " + l + "s"));
                                 Thread.sleep(1000);
                             }
-                            if (engine.isCancelled())
+                            if (eng.isCancelled())
                                 throw new java.io.IOException("Stopped");
                             result[0] = "";
-                            runOnUiThread(() -> setThinking("Retrying…"));
+                            runOnUiThread(() -> think(r, "Retrying…"));
                             if (seenSession[0] != null && !seenSession[0].isEmpty()) {
                                 askSession = seenSession[0];
                                 askPrompt = "Your last turn stopped on the model's usage limit. Continue from where you "
                                         + "stopped and finish what was asked.";
                             }
                         }
-                        missed.addAll(engine.takeUnsteered());
+                        missed.addAll(eng.takeUnsteered());
                         if (!answered[0] && result[0].isEmpty())
                             result[0] = "No reply. Check the provider and model settings.";
-                        if (readOnly)
-                            project.discard();
-                        else
-                            changes.addAll(project.finish());
+                        changes.addAll(stageOut(r.proj, !readOnly));
                     } catch (Exception e) {
-                        missed.addAll(engine.takeUnsteered());
-                        boolean userStop = engine.isCancelled();
+                        missed.addAll(eng.takeUnsteered());
+                        boolean userStop = eng.isCancelled();
                         if (userStop)
                             result[0] = STOPPED;
                         else if (result[0].isEmpty())
-                            result[0] = redact(message(e));
+                            result[0] = redact(r, message(e));
+                        // a stop or an error keeps the work done so far (reviewed under Changes, or Continue goes on);
+                        // a plan's read-only folder is dropped
                         try {
-                            if (userStop)
-                                changes.addAll(project.finish()); // a stop keeps the work done so far
-                            else if (readOnly)
-                                project.discard();
-                            else // an error keeps it too: the user reviews it under Changes (or Continue goes on)
-                                changes.addAll(project.finish());
+                            if (staged)
+                                changes.addAll(stageOut(r.proj, userStop || !readOnly));
+                            else
+                                changes.addAll(stageFallback(r.proj, userStop || !readOnly));
                         } catch (Exception ignored) {
                         }
                     }
-                },
-                () -> {
-                    steerable = false;
-                    if (project.root.getName().equals(runProject) && chatName.equals(runChat))
-                        unsent.addAll(missed);
-                    if (sawCompaction[0] && project.root.getName().equals(runProject) && chatName.equals(runChat))
-                        record("compact", "OpenCode compacted this session automatically to stay within the model's "
-                                + "context window.");
-                    finishRun(result[0], changes, before, shownArtifacts, runProject, runChat);
+                    runOnUiThread(() -> {
+                        r.steerable = false;
+                        if (isDestroyed()) {
+                            detachedRun(r, result[0]);
+                            return;
+                        }
+                        if (!missed.isEmpty())
+                            (shown(r) ? unsent : r.unsent).addAll(missed);
+                        if (sawCompaction[0])
+                            rec(r, "compact", "OpenCode compacted this session automatically to stay within the model's "
+                                    + "context window.");
+                        finishRun(r, result[0], changes, before, shownArtifacts);
+                    });
                 });
     }
     String progressLine(String tool, String desc) {
@@ -6886,72 +7641,118 @@ public final class MainActivity extends Workspace {
         return "Working · " + what;
     }
     static final String STOPPED = "\u0000stopped";
-    void finishRun(String problemText, List<String> changes, Map<String, Long> before, Set<String> shownArtifacts,
-            String runProject, String runChat) {
-        running = false;
-        clearLive();
-        clearRun();
-        if (VoiceCall.active != null)
+    void finishRun(ChatRun r, String problemText, List<String> changes, Map<String, Long> before,
+            Set<String> shownArtifacts) {
+        String runProject = r.project, runChat = r.chat;
+        boolean same = shown(r);
+        if (same)
+            clearLive();
+        clearRun(runProject, runChat);
+        if (same && VoiceCall.active != null)
             getWindow().getDecorView().post(() -> {
                 if (VoiceCall.active != null)
                     VoiceCall.active.onReply(problemText != null && !problemText.isEmpty() && !STOPPED.equals(problemText)
                             ? problemText : lastReply());
             });
-        if (!afterRunQueue.isEmpty()) {
-            List<Runnable> next = new ArrayList<>(afterRunQueue);
-            afterRunQueue.clear();
-            getWindow().getDecorView().post(() -> { for (Runnable r : next) r.run(); });
-        }
-        PocketService.stop(this);
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (problemText != null && problemText.isEmpty() && settings != null)
-            Limits.remember(settings.id(), 0); // the model answered: it is not limited (any more)
-        boolean same = project.root.getName().equals(runProject) && chatName.equals(runChat);
-        if (same) {
+        if (problemText != null && problemText.isEmpty())
+            Limits.remember(r.settings.id(), 0); // the model answered: it is not limited (any more)
+        if (same)
             changed = changes;
-            if (artifacts != null)
-                for (Artifacts.Item it : artifacts.list()) {
-                    Long old = before.get(it.name);
-                    if ((old == null || it.updated > old) && !shownArtifacts.contains(it.name))
-                        record("artifact", it.name);
-                }
-            if (STOPPED.equals(problemText)) {
-                if (queued.isEmpty())
-                    record("note", "Stopped. You can continue this conversation.");
-            } else if (!problemText.isEmpty()) {
-                String problem = problemText.length() > 1200 ? problemText.substring(0, 1200) + "…" : problemText;
-                if (problem.toLowerCase(Locale.ROOT).contains("session interrupted"))
-                    record("note", "Turn stopped. You can continue this conversation.");
-                else {
-                    record("error", problem);
-                    if (!CoMode.quota(problem)) // after a usage limit the session stays, so Continue resumes it
-                        session = "";
-                }
+        if (r.artifacts != null)
+            for (Artifacts.Item it : r.artifacts.list()) {
+                Long old = before.get(it.name);
+                if ((old == null || it.updated > old) && !shownArtifacts.contains(it.name))
+                    rec(r, "artifact", it.name);
             }
-            saveChat();
+        if (STOPPED.equals(problemText)) {
+            if (queueOf(r).isEmpty())
+                rec(r, "note", "Stopped. You can continue this conversation.");
+        } else if (!problemText.isEmpty()) {
+            String problem = problemText.length() > 1200 ? problemText.substring(0, 1200) + "…" : problemText;
+            if (problem.toLowerCase(Locale.ROOT).contains("session interrupted"))
+                rec(r, "note", "Turn stopped. You can continue this conversation.");
+            else {
+                rec(r, "error", problem);
+                if (!CoMode.quota(problem)) // after a usage limit the session stays, so Continue resumes it
+                    sess(r, "");
+            }
         }
-        String k = key(runProject, runChat);
+        saveRun(r);
+        metas.remove(new File(new File(new File(projects, runProject), "chats"), runChat).getPath());
+        String k = r.key;
         boolean viewing = resumed && tab == AGENT && same;
         if (!viewing) {
             unread().add(k);
             saveUnread();
         }
-        runKey = "";
+        // what the next turn of this chat needs, when it is not on screen
+        List<String> leftUnsent = same ? new ArrayList<String>() : new ArrayList<>(r.unsent);
+        List<String> leftQueued = same ? new ArrayList<String>() : new ArrayList<>(r.queued);
+        endRun(r);
         if (problemText.isEmpty())
             autoTitle(runProject, runChat);
         Meta m = meta(new File(new File(new File(projects, runProject), "chats"), runChat));
         if (!automationFinished(runProject, runChat, !problemText.isEmpty() && !STOPPED.equals(problemText),
                     STOPPED.equals(problemText) ? "Stopped" : problemText))
-            alertUser(problemText.isEmpty() ? "Agent finished" : "Agent stopped", m.title, false);
+            alertUser(problemText.isEmpty() ? "Agent finished" : "Agent stopped", m.title, false, runProject, runChat,
+                    notifyId(5, k));
         if (tab == HOME || tab == AGENT)
             render();
         if ((!queued.isEmpty() || !unsent.isEmpty()) && same)
             root.post(this::drainQueue);
+        else if (!same && (!leftUnsent.isEmpty() || !leftQueued.isEmpty()))
+            root.post(() -> continueAside(runProject, runChat, leftUnsent, leftQueued));
         else if (same && problemText.isEmpty() && ctxTokens > contextLimit() * 0.85 && pendingRun == null)
             root.post(() -> compact(true));
         else
             root.post(this::drainPending);
         onRunEndedForAutomations();
+    }
+    /**
+     * Messages the user queued in a chat (or that its turn could not take) while it ran off screen: its next turn
+     * starts there in the background, the rest stay queued on it.
+     */
+    void continueAside(String name, String chat, List<String> unsentLeft, List<String> queuedLeft) {
+        if (runs.containsKey(key(name, chat)))
+            return;
+        if (project != null && project.root.getName().equals(name) && chatName.equals(chat)) {
+            unsent.addAll(unsentLeft); // the user opened it meanwhile: it continues on screen
+            queued.addAll(queuedLeft);
+            render();
+            drainQueue();
+            return;
+        }
+        boolean fromUnsent = !unsentLeft.isEmpty();
+        String next = fromUnsent ? unsentLeft.remove(0) : queuedLeft.remove(0);
+        ChatRun r = canAside(name, chat, next) ? sendAside(name, chat, next, "", null, "", !fromUnsent, null) : null;
+        if (r == null) { // can't run in the background (Co mode team, a command…): it is sent there when that chat is free
+            FollowUps.add(this, name, chat, next);
+            for (String s : unsentLeft) FollowUps.add(this, name, chat, s);
+            for (String s : queuedLeft) FollowUps.add(this, name, chat, s);
+            drainFollowUps();
+            return;
+        }
+        r.unsent.addAll(unsentLeft);
+        r.queued.addAll(queuedLeft);
+        if (tab == HOME || tab == AGENT)
+            render();
+    }
+    /** A run finished after this window was destroyed (the foreground service kept it going). */
+    void detachedRun(ChatRun r, String problem) {
+        try {
+            if (STOPPED.equals(problem))
+                rec(r, "note", "Stopped. You can continue this conversation.");
+            else if (problem != null && !problem.isEmpty())
+                rec(r, "error", problem.length() > 1200 ? problem.substring(0, 1200) + "…" : problem);
+            saveRun(r);
+        } catch (Exception ignored) {
+        }
+        clearRun(r.project, r.chat);
+        endRun(r);
+        boolean failed = problem != null && !problem.isEmpty() && !STOPPED.equals(problem);
+        if (!automationFinished(r.project, r.chat, failed, failed ? problem : ""))
+            alertUser("Agent finished", "Open the conversation to see the result.", false, r.project, r.chat,
+                    notifyId(5, r.key));
     }
 
     String providerName() {
