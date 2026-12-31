@@ -204,7 +204,7 @@ public final class MainActivity extends Workspace {
         resumed = true;
         live = this;
         if (root != null)
-            root.postDelayed(() -> Updater.check(this, false), 3000); // throttled to every 30 min
+            root.postDelayed(() -> Updater.check(this, false), 3000); // every open / return (20 s burst guard)
         Browser.shower = this::handoffPage;
         Browser.showerOwner = this;
         visible = true;

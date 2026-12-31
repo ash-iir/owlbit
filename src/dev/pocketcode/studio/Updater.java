@@ -14,8 +14,9 @@ import java.net.URL;
 import org.json.*;
 
 /**
- * Built-in updater (owner, 2026-12-31 17:28): on every app open (at most every 30 min) it reads the latest release of
- * the public repo; a newer version shows its changelog with Update / Later / Skip. Update downloads the APK for this
+ * Built-in updater (owner, 2026-12-31 17:28 / 19:51): on every app open or return to the app it reads the latest release
+ * of the public repo (only a 20 s guard against bursts); a newer version shows its changelog with Update / Later / Skip.
+ * The APK downloads in up to {@link #PARTS} parallel ranges (owner: 6-8 threads), single stream when ranges fail. Update downloads the APK for this
  * phone's ABI and installs it with PackageInstaller (same signing key, data kept). After an update, the first open
  * shows "What's new" once.
  */
@@ -24,7 +25,8 @@ final class Updater {
     private static final String LAST_CHECK = "update.lastCheck", SKIP = "update.skip", SEEN = "update.seenVersion";
     private static final String ACTION = "app.owlbit.UPDATE_STATUS";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static volatile boolean checking, downloading;
+    private static volatile boolean checking, downloading, offering;
+    static final int PARTS = 8;
 
     static String current(Context c) {
         try {
@@ -77,6 +79,7 @@ final class Updater {
             a.prefs.edit().putString(SEEN, now).apply(); // fresh install: nothing to announce
         } else if (compare(seen, now) < 0) {
             a.prefs.edit().putString(SEEN, now).apply();
+            clearCache(a, null); // installed: the kept APK is no longer needed
             new Thread(() -> {
                 try {
                     JSONObject r = get(API + "/tags/v" + now);
@@ -93,9 +96,9 @@ final class Updater {
 
     static void check(MainActivity a, boolean manual) {
         long last = a.prefs.getLong(LAST_CHECK, 0);
-        if (!manual && System.currentTimeMillis() - last < 30 * 60_000L)
+        if (!manual && System.currentTimeMillis() - last < 20_000L) // open + resume fire together: one check
             return;
-        if (checking || downloading)
+        if (checking || downloading || (offering && !manual))
             return;
         checking = true;
         new Thread(() -> {
@@ -112,7 +115,8 @@ final class Updater {
                 if (!manual && tag.equals(a.prefs.getString(SKIP, "")))
                     return;
                 String apk = asset(r);
-                MAIN.post(() -> offer(a, tag.replaceFirst("^[vV]", ""), r.optString("body", ""), apk));
+                long size = assetSize(r, apk);
+                MAIN.post(() -> offer(a, tag.replaceFirst("^[vV]", ""), r.optString("body", ""), apk, size));
             } catch (Exception e) {
                 if (manual)
                     MAIN.post(() -> a.alert("Couldn\u2019t check for updates", String.valueOf(e.getMessage())));
@@ -123,6 +127,32 @@ final class Updater {
     }
 
     /** The release asset for this phone: x86_64 on emulators/Chromebooks, arm64 otherwise. */
+    private static long assetSize(JSONObject r, String url) {
+        JSONArray as = r.optJSONArray("assets");
+        for (int i = 0; as != null && i < as.length(); i++) {
+            JSONObject x = as.optJSONObject(i);
+            if (x != null && url.equals(x.optString("browser_download_url")))
+                return x.optLong("size", -1);
+        }
+        return -1;
+    }
+    /** Downloaded APKs are kept per version (files/updates/owlbit-X.apk) until that version is installed, so a missed
+     *  or cancelled install prompt never means downloading again. */
+    static File cached(Context c, String version) {
+        File d = new File(c.getFilesDir(), "updates");
+        d.mkdirs();
+        return new File(d, "owlbit-" + version + ".apk");
+    }
+    static boolean ready(Context c, String version, long size) {
+        File f = cached(c, version);
+        return size > 0 ? f.length() == size : f.length() > 0 && new File(f.getPath() + ".ok").exists();
+    }
+    static void clearCache(Context c, String keep) {
+        File[] fs = new File(c.getFilesDir(), "updates").listFiles();
+        for (int i = 0; fs != null && i < fs.length; i++)
+            if (keep == null || !fs[i].getName().startsWith("owlbit-" + keep + ".apk"))
+                fs[i].delete();
+    }
     private static String asset(JSONObject r) {
         boolean x86 = Build.SUPPORTED_ABIS.length > 0 && Build.SUPPORTED_ABIS[0].startsWith("x86");
         JSONArray as = r.optJSONArray("assets");
@@ -154,10 +184,14 @@ final class Updater {
         pg.dialog.show();
     }
 
-    private static void offer(MainActivity a, String version, String body, String apk) {
+    private static void offer(MainActivity a, String version, String body, String apk, long size) {
         if (a.isFinishing() || a.isDestroyed())
             return;
+        if (offering)
+            return;
+        offering = true;
         Ui.Page pg = a.page("Update available", "Owlbit " + version + "  \u00b7  you have " + current(a));
+        pg.dialog.setOnDismissListener(d -> offering = false);
         TextView t = a.label("", a.sp(14.5f), Ui.TEXT);
         t.setText(a.markdown(body.trim().isEmpty() ? "Bug fixes and improvements." : body));
         t.setLineSpacing(0, 1.15f);
@@ -176,8 +210,8 @@ final class Updater {
         bar.addView(a.chip("Later", pg.dialog::dismiss));
         a.gap(bar, 10);
         TextView[] go = {null};
-        go[0] = a.primary("Update", () -> {
-            if (apk.isEmpty()) {
+        go[0] = a.primary(ready(a, version, size) ? "Install" : "Update", () -> {
+            if (apk.isEmpty() && !ready(a, version, size)) {
                 try {
                     a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ash-iir/owlbit/releases/latest")));
                 } catch (Exception ignored) {
@@ -197,9 +231,11 @@ final class Updater {
             go[0].setEnabled(false);
             go[0].setAlpha(.5f);
             status.setVisibility(android.view.View.VISIBLE);
-            download(a, apk, status, () -> {
+            download(a, apk, version, size, status, () -> {
                 go[0].setEnabled(true);
                 go[0].setAlpha(1f);
+                if (ready(a, version, size))
+                    go[0].setText("Install"); // the APK is kept: Install again needs no download
             });
         });
         bar.addView(go[0]);
@@ -208,7 +244,7 @@ final class Updater {
     }
 
     /** Streams the APK into a PackageInstaller session (progress on {@code status}), then asks Android to install. */
-    private static void download(MainActivity a, String url, TextView status, Runnable failed) {
+    private static void download(MainActivity a, String url, String version, long size, TextView status, Runnable failed) {
         downloading = true;
         status.setText("Downloading\u2026");
         new Thread(() -> {
@@ -221,28 +257,22 @@ final class Updater {
                     p.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
                 int id = pi.createSession(p);
                 s = pi.openSession(id);
-                HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
-                h.setInstanceFollowRedirects(true);
-                h.setConnectTimeout(15_000);
-                h.setReadTimeout(30_000);
-                h.setRequestProperty("User-Agent", "Owlbit-updater");
-                if (h.getResponseCode() != 200)
-                    throw new IOException("Download failed (" + h.getResponseCode() + ")");
-                long total = h.getContentLengthLong(), done = 0;
-                int lastPct = -1;
-                try (InputStream in = h.getInputStream(); OutputStream out = s.openWrite("owlbit.apk", 0, total)) {
+                File apkFile = cached(a, version);
+                if (!ready(a, version, size)) {
+                    clearCache(a, null);
+                    File part = new File(apkFile.getPath() + ".part");
+                    fetch(url, part, txt -> MAIN.post(() -> status.setText(txt)));
+                    if (size > 0 && part.length() != size)
+                        throw new IOException("Download incomplete");
+                    if (!part.renameTo(apkFile))
+                        throw new IOException("Couldn\u2019t save the download");
+                    new File(apkFile.getPath() + ".ok").createNewFile();
+                }
+                long total = apkFile.length();
+                try (InputStream in = new FileInputStream(apkFile); OutputStream out = s.openWrite("owlbit.apk", 0, total)) {
                     byte[] b = new byte[1 << 16];
-                    for (int n; (n = in.read(b)) > 0;) {
+                    for (int n; (n = in.read(b)) > 0;)
                         out.write(b, 0, n);
-                        done += n;
-                        int pct = total > 0 ? (int) (done * 100 / total) : -1;
-                        if (pct != lastPct) {
-                            lastPct = pct;
-                            long mb = done >> 20;
-                            String txt = pct >= 0 ? "Downloading " + pct + "%" : "Downloading " + mb + " MB";
-                            MAIN.post(() -> status.setText(txt));
-                        }
-                    }
                     s.fsync(out);
                 }
                 MAIN.post(() -> status.setText("Installing\u2026 Owlbit restarts when it is done."));
@@ -300,5 +330,134 @@ final class Updater {
                 });
             }
         }, "owl-download").start();
+    }
+
+    interface Progress {
+        void show(String text);
+    }
+    private static HttpURLConnection open(String url, long from, long to) throws IOException {
+        HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+        h.setInstanceFollowRedirects(true);
+        h.setConnectTimeout(15_000);
+        h.setReadTimeout(30_000);
+        h.setRequestProperty("User-Agent", "Owlbit-updater");
+        if (from >= 0)
+            h.setRequestProperty("Range", "bytes=" + from + "-" + to);
+        return h;
+    }
+    /**
+     * Downloads {@code url} into {@code dst}: probes with a 1-byte range (follows the GitHub redirect once and keeps
+     * the final URL), then {@link #PARTS} threads fetch their own ranges, each retrying 3 times from where it stopped.
+     * Falls back to one plain stream when the server gives no size or no ranges.
+     */
+    static void fetch(String url, File dst, Progress p) throws Exception {
+        p.show("Downloading\u2026");
+        HttpURLConnection probe = open(url, 0, 0);
+        int code = probe.getResponseCode();
+        String range = probe.getHeaderField("Content-Range"); // bytes 0-0/12345
+        String fin = probe.getURL().toString();
+        probe.disconnect();
+        long total = -1;
+        if (code == 206 && range != null && range.contains("/"))
+            try {
+                total = Long.parseLong(range.substring(range.lastIndexOf('/') + 1).trim());
+            } catch (NumberFormatException ignored) {
+            }
+        if (total <= 0) {
+            single(url, dst, p);
+            return;
+        }
+        final long size = total;
+        final long[] got = new long[PARTS];
+        final Exception[] err = {null};
+        try (RandomAccessFile f = new RandomAccessFile(dst, "rw")) {
+            f.setLength(size);
+        }
+        long chunk = (size + PARTS - 1) / PARTS;
+        Thread[] ts = new Thread[PARTS];
+        for (int k = 0; k < PARTS; k++) {
+            final int idx = k;
+            final long start = k * chunk, end = Math.min(size, start + chunk) - 1;
+            ts[k] = new Thread(() -> {
+                int tries = 0;
+                while (start + got[idx] <= end && err[0] == null) {
+                    try (RandomAccessFile f = new RandomAccessFile(dst, "rw")) {
+                        HttpURLConnection h = open(fin, start + got[idx], end);
+                        if (h.getResponseCode() != 206)
+                            throw new IOException("range not supported (" + h.getResponseCode() + ")");
+                        f.seek(start + got[idx]);
+                        try (InputStream in = h.getInputStream()) {
+                            byte[] b = new byte[1 << 16];
+                            for (int n; (n = in.read(b)) > 0;) {
+                                f.write(b, 0, n);
+                                synchronized (got) {
+                                    got[idx] += n;
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        if (++tries >= 3) {
+                            synchronized (got) {
+                                if (err[0] == null)
+                                    err[0] = e;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }, "owl-dl-" + k);
+            if (start <= end)
+                ts[k].start();
+            else
+                ts[k] = null;
+        }
+        int lastPct = -1;
+        while (true) {
+            boolean alive = false;
+            for (Thread t : ts)
+                if (t != null && t.isAlive())
+                    alive = true;
+            long done = 0;
+            synchronized (got) {
+                for (long g : got)
+                    done += g;
+            }
+            int pct = (int) (done * 100 / size);
+            if (pct != lastPct) {
+                lastPct = pct;
+                p.show("Downloading " + pct + "%  \u00b7  " + (done >> 20) + " of " + (size >> 20) + " MB");
+            }
+            if (!alive)
+                break;
+            Thread.sleep(250);
+        }
+        if (err[0] != null) {
+            p.show("Downloading\u2026");
+            single(url, dst, p); // ranges broke: one plain stream
+            return;
+        }
+        if (dst.length() != size)
+            throw new IOException("Download incomplete");
+    }
+    private static void single(String url, File dst, Progress p) throws Exception {
+        HttpURLConnection h = open(url, -1, -1);
+        if (h.getResponseCode() != 200)
+            throw new IOException("Download failed (" + h.getResponseCode() + ")");
+        long total = h.getContentLengthLong(), done = 0;
+        int lastPct = -1;
+        try (InputStream in = h.getInputStream(); OutputStream out = new FileOutputStream(dst)) {
+            byte[] b = new byte[1 << 16];
+            for (int n; (n = in.read(b)) > 0;) {
+                out.write(b, 0, n);
+                done += n;
+                int pct = total > 0 ? (int) (done * 100 / total) : -1;
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    p.show(pct >= 0 ? "Downloading " + pct + "%" : "Downloading " + (done >> 20) + " MB");
+                }
+            }
+        }
+        if (total > 0 && dst.length() != total)
+            throw new IOException("Download incomplete");
     }
 }
