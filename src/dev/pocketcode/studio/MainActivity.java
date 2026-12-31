@@ -83,6 +83,7 @@ public final class MainActivity extends Workspace {
         Toolbox.shims(this);
         Toolbox.watchOpens(this); // links the agent's tools open (OAuth sign-ins) go to the phone's browser
         Browser.shower = this::handoffPage; // the agent's browser hands a page to the user
+        Browser.showerOwner = this;
         Limits.migrate();
         Browser.prewarm(this);
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
@@ -174,6 +175,8 @@ public final class MainActivity extends Workspace {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        Browser.shower = this::handoffPage;
+        Browser.showerOwner = this;
         visible = true;
         if (pinned && chatScroll != null && stream != null) // back from the background: show the live end
             chatScroll.post(() -> {
@@ -421,8 +424,10 @@ public final class MainActivity extends Workspace {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        if (Browser.shower != null)
+        if (Browser.showerOwner == this) { // a newer window may already have taken over
             Browser.shower = null;
+            Browser.showerOwner = null;
+        }
         // A run in progress keeps going in the foreground service; only an idle app tears the engine down.
         boolean working = running || busy;
         if (engine != null && !working)

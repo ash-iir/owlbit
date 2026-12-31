@@ -512,6 +512,23 @@ final class Browser {
         java.util.concurrent.CompletableFuture<String> show(String url, String reason);
     }
     static volatile Shower shower;
+    static volatile Object showerOwner;
+    private static void notifyOpen(String reason) {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm.getNotificationChannel("agent") == null)
+                nm.createNotificationChannel(new android.app.NotificationChannel("agent", "Agent",
+                        android.app.NotificationManager.IMPORTANCE_HIGH));
+            android.content.Intent open = app.getPackageManager().getLaunchIntentForPackage(app.getPackageName());
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, 7, open,
+                    android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+            nm.notify(3, new android.app.Notification.Builder(app, "agent").setSmallIcon(PocketService.smallIcon(app))
+                                 .setContentTitle("Your turn in the browser")
+                                 .setContentText(reason == null || reason.isEmpty() ? "Open Owlbit to continue" : reason)
+                                 .setContentIntent(pi).setAutoCancel(true).build());
+        } catch (Exception ignored) {
+        }
+    }
 
     private static Reply handoff(org.json.JSONObject msg, String session) {
         Reply r = new Reply();
@@ -530,11 +547,16 @@ final class Browser {
                     url = m.group();
             }
             Shower sh = shower;
+            if (sh == null && !url.isEmpty()) { // app closed: ask the user to open it, then go on by itself
+                notifyOpen(reason);
+                for (int i = 0; i < 30 * 60 && (sh = shower) == null; i++)
+                    Thread.sleep(1000);
+            }
             if (url.isEmpty()) {
                 text = "No page to show: pass `url`.";
                 error = true;
             } else if (sh == null) {
-                text = "The app isn't open, so the page can't be shown. Ask the user to open Owlbit and try again.";
+                text = "The user didn't open the app within 30 minutes. Tell them the page is waiting.";
                 error = true;
             } else {
                 // the user's browser starts with this browser's cookies
