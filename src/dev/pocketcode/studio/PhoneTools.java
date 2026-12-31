@@ -176,8 +176,8 @@ final class PhoneTools {
                 .setSmallIcon(PocketService.smallIcon(c))
                 .setColor(COLOR)
                 .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentText(NotifyText.line(text))
+                .setStyle(new Notification.BigTextStyle().bigText(NotifyText.rich(text)))
                 .setContentIntent(open)
                 .setShowWhen(true)
                 .setAutoCancel(true);

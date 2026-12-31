@@ -7152,8 +7152,8 @@ public final class MainActivity extends Workspace {
                                      .setSmallIcon(PocketService.smallIcon(this))
                                      .setColor(ACCENT)
                                      .setContentTitle(title)
-                                     .setContentText(text)
-                                     .setStyle(new Notification.BigTextStyle().bigText(text))
+                                     .setContentText(NotifyText.line(text))
+                                     .setStyle(new Notification.BigTextStyle().bigText(NotifyText.rich(text)))
                                      .setContentIntent(pi)
                                      .setAutoCancel(true)
                                      .build();

@@ -154,7 +154,7 @@ public final class PocketService extends Service {
                                          .setSmallIcon(smallIcon(c))
                                          .setColor(0xff2f71e3)
                                          .setContentTitle(title)
-                                         .setContentText(text)
+                                         .setContentText(NotifyText.line(text))
                                          .setOngoing(true)
                                          .setOnlyAlertOnce(true)
                                          .setShowWhen(false)

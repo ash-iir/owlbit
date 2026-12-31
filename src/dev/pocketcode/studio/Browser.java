@@ -612,7 +612,7 @@ final class Browser {
                     android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
             nm.notify(3, new android.app.Notification.Builder(app, "agent").setSmallIcon(PocketService.smallIcon(app))
                                  .setContentTitle("Your turn in the browser")
-                                 .setContentText(reason == null || reason.isEmpty() ? "Open Owlbit to continue" : reason)
+                                 .setContentText(reason == null || reason.isEmpty() ? "Open Owlbit to continue" : NotifyText.line(reason))
                                  .setContentIntent(pi).setAutoCancel(true).build());
         } catch (Exception ignored) {
         }

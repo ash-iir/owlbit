@@ -171,8 +171,13 @@ final class AutomationNotify {
 
     private static Notification.Builder base(Context c, String channel, String automationId, String project,
             String chat, String title, String text, String status) {
-        String line = status == null || status.isEmpty() ? text : text.isEmpty() ? status : status + " \u00b7 " + text;
-        String big = status == null || status.isEmpty() ? text : text.isEmpty() ? status : status + "\n\n" + text;
+        // agent markdown -> clean notification text (NotifyText): no raw **, >, # or long links
+        String plain = NotifyText.line(text);
+        CharSequence rich = NotifyText.rich(text);
+        boolean noStatus = status == null || status.isEmpty();
+        String line = noStatus ? plain : plain.isEmpty() ? status : status + " \u00b7 " + plain;
+        CharSequence big = noStatus ? rich
+                : rich.length() == 0 ? status : new android.text.SpannableStringBuilder(status).append("\n\n").append(rich);
         return new Notification.Builder(c, channel)
                 .setSmallIcon(PocketService.smallIcon(c))
                 .setColor(COLOR)
