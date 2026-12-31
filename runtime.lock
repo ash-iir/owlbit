@@ -3,3 +3,6 @@
 RUNTIME_REVISION=f7c72130fa53896d
 RUNTIME_URL=https://github.com/ash-iir/owlbit/releases/download/runtime-f7c72130fa53896d/native.zip
 RUNTIME_SHA256=63e257da9030067563fddf3b795ea97a814f1518a6afc676bc3ee681e90806c9
+# x86_64 (emulators, Chromebooks): made by the "Build x86_64 runtime" workflow with tools/pack_abi.py.
+RUNTIME_X86_64_URL=https://github.com/ash-iir/owlbit/releases/download/runtime-f7c72130fa53896d/native-x86_64.zip
+RUNTIME_X86_64_SHA256=a3aeb776c13a0dbd32ad7ff6498cf8403c26626292700a3cacae37f35acb14ab

@@ -7,7 +7,7 @@
   &nbsp;
   <a href="https://github.com/ash-iir/owlbit/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ash-iir/owlbit/build.yml?branch=main&style=for-the-badge&label=build" alt="Build status"></a>
   &nbsp;
-  <img src="https://img.shields.io/badge/Android-10%2B%20·%20ARM64-3B82F6?style=for-the-badge" alt="Android 10+, ARM64">
+  <img src="https://img.shields.io/badge/Android-10%2B%20·%20ARM64%20·%20x86__64-3B82F6?style=for-the-badge" alt="Android 10+, ARM64 and x86_64">
 </p>
 
 <p align="center">
@@ -87,8 +87,8 @@ changed. You review it on the bus and keep it, or throw it away.
 2. Open it on your phone. Android asks once to allow installs from your browser or file manager.
 3. Open Owlbit, pick a model (the free ones need no account) and describe what you want to build.
 
-Owlbit needs an ARM64 phone with Android 10 or newer. New versions install over old ones as long as both come from
-this page's releases.
+Owlbit needs Android 10 or newer. Phones use `Owlbit-v*.apk` (ARM64); emulators and Chromebooks use
+`Owlbit-v*-x86_64.apk`. New versions install over old ones as long as both come from this page's releases.
 
 ## Your code stays yours
 

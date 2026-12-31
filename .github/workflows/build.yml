@@ -13,6 +13,11 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    env:
+      OWLBIT_ABI: ${{ matrix.abi }}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,9 +36,9 @@ jobs:
         with:
           path: |
             build/tools/android.jar
-            build/native.zip
+            build/native*.zip
             libs
-          key: deps-${{ hashFiles('runtime.lock', 'build.sh') }}
+          key: deps-${{ matrix.abi }}-${{ hashFiles('runtime.lock', 'build.sh') }}
 
       - name: Signing key
         env:
@@ -55,18 +60,24 @@ jobs:
 
       - name: Version
         id: v
-        run: echo "name=$(grep -o 'versionName="[^"]*"' AndroidManifest.xml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "name=$(grep -o 'versionName="[^"]*"' AndroidManifest.xml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+          if [ "$OWLBIT_ABI" = x86_64 ]; then echo "apk=build/Owlbit-x86_64.apk" "suffix=-x86_64"; else echo "apk=build/Owlbit.apk" "suffix="; fi | tr ' ' '\n' >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Owlbit-${{ steps.v.outputs.name }}
-          path: build/Owlbit.apk
+          name: Owlbit-${{ steps.v.outputs.name }}${{ steps.v.outputs.suffix }}
+          path: ${{ steps.v.outputs.apk }}
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.v.outputs.apk }}
+          SUFFIX: ${{ steps.v.outputs.suffix }}
         run: |
-          cp build/Owlbit.apk "build/Owlbit-${GITHUB_REF_NAME}.apk"
-          gh release create "$GITHUB_REF_NAME" "build/Owlbit-${GITHUB_REF_NAME}.apk" \
-            --title "Owlbit ${GITHUB_REF_NAME#v}" --generate-notes
+          out="build/Owlbit-${GITHUB_REF_NAME}${SUFFIX}.apk"
+          cp "$APK" "$out"
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "Owlbit ${GITHUB_REF_NAME#v}" --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" "$out" --clobber
