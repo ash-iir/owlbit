@@ -2699,14 +2699,17 @@ public final class MainActivity extends Workspace {
         String symbol = shell ? "terminal"
                 : kind.equals("read") ? "file"
                 : kind.equals("write") || kind.equals("edit") || kind.equals("patch") ? "edit"
-                : kind.startsWith("web") ? "globe" : "search";
+                : kind.startsWith("web") || kind.startsWith("browser_") ? "globe"
+                : kind.equals("question") ? "help" : "search";
         String verb = shell ? "Running command"
                 : kind.equals("read") ? "Reading"
                 : kind.equals("write") ? "Creating"
                 : kind.equals("edit") || kind.equals("patch") ? "Editing"
                 : kind.equals("glob") || kind.equals("grep") || kind.equals("list") ? "Searching"
                 : kind.equals("webfetch") ? "Reading page"
-                : kind.equals("websearch") ? "Searching the web" : "Working";
+                : kind.equals("websearch") ? "Searching the web"
+                : kind.equals("question") ? "Waiting for your answer"
+                : kind.startsWith("browser_") ? browserVerb(kind, false) : "Working";
         if (!shell) {
             int slash = target.lastIndexOf('/');
             if (slash >= 0 && slash < target.length() - 1)
@@ -2807,6 +2810,24 @@ public final class MainActivity extends Workspace {
             n = stream.indexOfChild(thinking) - 1;
         return n;
     }
+    /** Words for the built-in browser's tools: done ("Clicked") or running ("Clicking"). */
+    static String browserVerb(String kind, boolean done) {
+        String t = kind.substring("browser_".length());
+        switch (t) {
+            case "goto": return done ? "Opened page" : "Opening page";
+            case "markdown": case "tree": case "html": case "links": case "extract": return done ? "Read page" : "Reading page";
+            case "interactiveElements": case "findElement": case "detectForms": return done ? "Looked at page" : "Looking at page";
+            case "click": return done ? "Clicked" : "Clicking";
+            case "fill": return done ? "Typed" : "Typing";
+            case "press": return done ? "Pressed a key" : "Pressing a key";
+            case "selectOption": case "setChecked": return done ? "Chose an option" : "Choosing an option";
+            case "scroll": return done ? "Scrolled" : "Scrolling";
+            case "screenshot": return done ? "Took a screenshot" : "Taking a screenshot";
+            case "handoff": return done ? "You finished on the page" : "Waiting for you on the page";
+            case "waitForSelector": case "waitForState": return done ? "Waited for the page" : "Waiting for the page";
+            default: return done ? "Used the browser" : "Using the browser";
+        }
+    }
     View toolView(String value) {
         int space = value.indexOf("  ");
         String kind = space < 0 ? "tool" : value.substring(0, space);
@@ -2820,8 +2841,9 @@ public final class MainActivity extends Workspace {
         String symbol = shell ? "terminal"
                 : kind.equals("read") ? "file"
                 : kind.equals("write") || kind.equals("edit") || kind.equals("patch") ? "edit"
-                : kind.startsWith("web") ? "globe"
+                : kind.startsWith("web") || kind.startsWith("browser_") ? "globe"
                 : kind.equals("todowrite") || kind.equals("todoread") ? "checklist"
+                : kind.equals("question") ? "help"
                 : "search";
         String verb = shell ? "Ran command"
                 : kind.equals("read") ? "Read"
@@ -2831,6 +2853,8 @@ public final class MainActivity extends Workspace {
                 : kind.equals("webfetch") ? "Read page"
                 : kind.equals("websearch") ? "Searched the web"
                 : kind.equals("todowrite") ? "Updated task list"
+                : kind.equals("question") ? "Asked you"
+                : kind.startsWith("browser_") ? browserVerb(kind, true)
                 : kind.equals("tool") ? "Used a tool" : capitalize(kind);
         String target = parts[0].trim();
         if (!shell && (kind.equals("read") || kind.equals("write") || kind.equals("edit") || kind.equals("patch"))) {
@@ -2851,10 +2875,16 @@ public final class MainActivity extends Workspace {
             top.addView(cmd, weight(0, 28));
         } else
             spacer(top);
+        boolean empty = payload.trim().isEmpty() || (output.isEmpty() && target.isEmpty());
         View chev = ag("chevron", DIM, 14);
         chev.setRotation(-90);
-        top.addView(chev, lp(16, 28));
+        if (!empty)
+            top.addView(chev, lp(16, 28));
         g.addView(top, lp(F, 30));
+        if (empty) { // nothing to open (a question's answer is on its card): no empty box
+            g.setPadding(dp(6), 0, dp(6), 0);
+            return g;
+        }
         if (!failure)
             imageStrip(g, payload);
         LinearLayout detail = col();

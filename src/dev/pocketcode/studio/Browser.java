@@ -540,13 +540,16 @@ final class Browser {
     }
 
     static final String INSTRUCTIONS = "\n# Browser\n\n"
-            + "You have a fast built-in headless browser as the `browser_*` tools. Use it for websites that need "
-            + "JavaScript or interaction (search boxes, forms, sign-up flows, dashboards, multi-step pages); plain "
-            + "reading of a known URL can still use webfetch. It works on text: `browser_markdown` / `browser_tree` "
-            + "(pass `url` to open and read in one call), `browser_interactiveElements` lists clickable/fillable "
-            + "elements with node ids, then `browser_click` / `browser_fill` / `browser_press` / `browser_selectOption` "
-            + "act on them. After an action, read again only what you need. Cookies and logins are kept between runs. "
-            + "When a human is needed on a page (log in, captcha, 2FA, payment, approval), call `browser_handoff` "
-            + "with a short reason: the page opens for the user inside the app, you wait until they tap Done, then "
-            + "continue on the same page with their login. Never ask for passwords in chat.\n";
+            + "You have a fast built-in headless browser as the `browser_*` tools. Use it for anything on a website that "
+            + "needs JavaScript or interaction (search boxes, forms, sign-ups, logins, dashboards, multi-step pages); "
+            + "plain reading of a known URL can still use webfetch. It works on text: `browser_markdown` / "
+            + "`browser_tree` (pass `url` to open and read in one call), `browser_interactiveElements` lists clickable "
+            + "and fillable elements with node ids, then `browser_click` / `browser_fill` / `browser_press` / "
+            + "`browser_selectOption` act on them. After an action, read again only what you need. Cookies and logins "
+            + "are kept between runs.\n"
+            + "When a human is needed on a page (logging in to a site such as Google, a captcha, 2FA, a payment or "
+            + "approval), call `browser_handoff` with the page `url` and a short `reason` in the user's language. The "
+            + "page opens for the user inside this app and the tool returns only when they tap Done, with their login "
+            + "copied into your browser. Then check the result yourself and continue right away. Don't open such pages "
+            + "with xdg-open, don't ask the user to type \"done\", and never ask for passwords in chat.\n";
 }

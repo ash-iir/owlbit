@@ -161,13 +161,13 @@ final class Policy {
         return out;
     }
 
-    /** OpenCode "mcp" config ({servers:{...}}) or null. */
+    /** OpenCode "mcp" config ({"<name>": {...}}) or null. */
     JSONObject mcp() throws JSONException {
         JSONObject src = PluginsScreen.mcp();
         JSONObject servers = new JSONObject();
         String browser = Browser.url(a); // the built-in AI browser (browser_* tools)
         if (browser != null)
-            servers.put("browser", new JSONObject().put("type", "remote").put("url", browser).put("disabled", false));
+            servers.put("browser", new JSONObject().put("type", "remote").put("url", browser).put("enabled", true));
         for (Iterator<String> it = src.keys(); it.hasNext();) {
             String name = it.next();
             JSONObject s = src.optJSONObject(name);
@@ -206,13 +206,15 @@ final class Policy {
                     o.put("headers", headers);
             }
             boolean enabled = s.has("enabled") ? s.optBoolean("enabled", true) : !s.optBoolean("disabled", false);
-            o.put("disabled", !enabled);
+            o.put("enabled", enabled);
             if (!"browser".equals(name)) // the built-in browser keeps its name
                 servers.put(name, o);
         }
         if (servers.length() == 0)
             return null;
-        return new JSONObject().put("servers", servers);
+        // OpenCode 2.6.6 wants {"<name>": {type, url | command, enabled}} directly (checked with `opencode mcp list`;
+        // a {"servers": …} wrapper is read as no servers at all).
+        return servers;
     }
 
     static final String FINISH = "\n# Finish the job\n\n"
