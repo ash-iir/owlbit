@@ -16,13 +16,14 @@ import org.json.*;
  */
 final class Policy {
     static final int ALLOW = 0, ASK = 1, DENY = 2;
-    final MainActivity a;
+    /** Only used as a Context (browser/app-tool endpoints, toolbox instructions): the app window or the service. */
+    final android.content.Context a;
     /** Per-conversation preset override ("" = From settings). */
     String override = "";
-    Policy(MainActivity a) {
+    Policy(android.content.Context a) {
         this.a = a;
-        if (Prefs.p == null && a != null && a.prefs != null)
-            Prefs.p = a.prefs;
+        if (Prefs.p == null && a != null)
+            Prefs.p = a.getSharedPreferences("studio", android.content.Context.MODE_PRIVATE);
     }
     String preset() {
         return override.isEmpty() ? Prefs.preset() : Prefs.norm(override);

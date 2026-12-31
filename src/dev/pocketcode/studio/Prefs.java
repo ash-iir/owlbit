@@ -24,6 +24,8 @@ final class Prefs {
     static final String NOTIFY = "ag.notify";               // boolean, default true
     static final String SOUND = "ag.sound";                 // boolean, default false
     static final String VOLUME = "ag.volume";               // int 0..100, default 100
+    static final String QUIET_FROM = "quietFrom";           // "HH:mm" or "" (off): automation results post silently from…
+    static final String QUIET_TO = "quietTo";               // "HH:mm" or "" (off): …until (may wrap midnight); urgent still alerts
     // Agent › Permissions
     static final String PRESET = "ag.preset";               // "review" (default) | "auto" | "yolo" (was "turbo")
     static final String RULES = "ag.rules";                 // JSON array of {kind:"read|write|command|mcp|url", effect:"allow|ask|deny", value:"..."}

@@ -138,8 +138,37 @@ public final class AutomationReceiver extends BroadcastReceiver {
     }
     static void cancel(Context c, String id) {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
-        if (am != null)
+        if (am != null) {
             am.cancel(pending(c, id, 0, PendingIntent.FLAG_UPDATE_CURRENT));
+            am.cancel(oneOff(c, id, 0, PendingIntent.FLAG_UPDATE_CURRENT));
+        }
+    }
+    /** Alarm intent of a one-off extra run (own request code, so the regular schedule never replaces it). */
+    private static PendingIntent oneOff(Context c, String id, long due, int flags) {
+        Intent i = new Intent(c, AutomationReceiver.class).setAction(ACTION).putExtra(EXTRA, id);
+        if (due > 0)
+            i.putExtra(EXTRA_DUE, due);
+        return PendingIntent.getBroadcast(c, ("once:" + id).hashCode(), i, flags | PendingIntent.FLAG_IMMUTABLE);
+    }
+    /**
+     * Arms one extra run of automation {@code id} at {@code at} (millis), e.g. "Snooze 1h" on its result
+     * notification; one pending per automation (a later call replaces it), cancelled by {@link #cancel}. The run
+     * goes through onReceive like a scheduled one (queued, deduped by due time); the regular schedule is unchanged.
+     */
+    static void runAt(Context c, String id, long at) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null || id == null || id.isEmpty() || at <= 0)
+            return;
+        PendingIntent p = oneOff(c, id, at, PendingIntent.FLAG_UPDATE_CURRENT);
+        boolean exact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
+        try {
+            if (exact)
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+            else
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+        } catch (SecurityException e) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+        }
     }
     /**
      * Re-arms every automation (MainActivity.onCreate, boot, package replaced, time/zone change). First queues a
@@ -209,10 +238,14 @@ public final class AutomationReceiver extends BroadcastReceiver {
         }
         // re-arm from the fire time (+1 s) so this occurrence never re-arms itself; max(now) avoids a burst after a late delivery
         scheduleFrom(c, o, Math.max(due + 1000, now));
-        Intent open = new Intent(c, MainActivity.class)
-                              .putExtra(EXTRA, id)
-                              .putExtra(EXTRA_DUE, due)
-                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent open = openIntent(c, id, due);
+        // App not on screen: run it headless in the foreground service (Android 15+ blocks most background activity
+        // starts; starting a foreground service right after an exact alarm is allowed). The window, when it is on
+        // screen, keeps running automations itself (MainActivity.drainAutomations).
+        MainActivity win = MainActivity.live;
+        boolean onScreen = MainActivity.visible && win != null && win.resumed;
+        if (!onScreen && PocketService.runAutomations(c))
+            return;
         // Android 14+ silently drops a blocked background start (no exception), so decide up front:
         // only an app on screen or one holding the overlay permission may open itself.
         boolean canOpen = MainActivity.visible || android.provider.Settings.canDrawOverlays(c);
@@ -226,6 +259,18 @@ public final class AutomationReceiver extends BroadcastReceiver {
         }
         if (!started)
             notifyDue(c, o, open);
+    }
+    static Intent openIntent(Context c, String id, long due) {
+        return new Intent(c, MainActivity.class)
+                .putExtra(EXTRA, id)
+                .putExtra(EXTRA_DUE, due)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+    /** The "Automation due — tap to run" notification for a queued run (fallback when it can't run by itself). */
+    static void notifyDue(Context c, String id, long due) {
+        JSONObject o = id == null ? null : find(c, id);
+        if (o != null)
+            notifyDue(c, o, openIntent(c, id, due));
     }
     private static void notifyDue(Context c, JSONObject o, Intent open) {
         try {

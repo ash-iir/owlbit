@@ -13,10 +13,14 @@ import android.os.*;
  */
 public final class PocketService extends Service {
     static final String CHANNEL = "work", ACTION_STOP = "app.owlbit.STOP";
+    /** Runs queued automations without a window (HeadlessRunner), e.g. after an exact alarm on Android 15+. */
+    static final String ACTION_RUN = "app.owlbit.RUN_AUTOMATIONS";
     static final int ID = 7;
     static volatile String title = "Owlbit", text = "Working…", openProject = "", openChat = "";
     static volatile Runnable onStop;
     static volatile boolean active;
+    /** True between the app window's start() and stop(): a headless runner finishing must not stop its run. */
+    static volatile boolean appActive;
     private static long lastUpdate;
     private PowerManager.WakeLock lock;
 
@@ -25,6 +29,7 @@ public final class PocketService extends Service {
         text = x;
         openProject = project == null ? "" : project;
         openChat = chat == null ? "" : chat;
+        appActive = true;
         active = true;
         try {
             c.startForegroundService(new Intent(c, PocketService.class));
@@ -49,7 +54,57 @@ public final class PocketService extends Service {
         }
     }
     static void stop(Context c) {
-        active = false;
+        synchronized (PocketService.class) {
+            appActive = false;
+            if (HeadlessRunner.active) { // a background automation run still needs the service: show it again
+                title = HeadlessRunner.title;
+                text = HeadlessRunner.status;
+                openProject = HeadlessRunner.runningProject;
+                openChat = HeadlessRunner.runningChat;
+                lastUpdate = 0;
+                update(c, null, null);
+                return;
+            }
+            active = false;
+        }
+        try {
+            c.stopService(new Intent(c, PocketService.class));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Starts the service to run queued automations headless (HeadlessRunner). Allowed from the background right after
+     * an exact alarm (and while the app is visible); false when Android refused the start.
+     */
+    static boolean runAutomations(Context c) {
+        synchronized (PocketService.class) {
+            if (!appActive && !HeadlessRunner.active) {
+                title = "Automation";
+                text = "Running in the background\u2026";
+                openProject = "";
+                openChat = "";
+            }
+            active = true;
+        }
+        try {
+            c.startForegroundService(new Intent(c, PocketService.class).setAction(ACTION_RUN));
+            return true;
+        } catch (Exception e) { // ForegroundServiceStartNotAllowedException and friends
+            synchronized (PocketService.class) {
+                if (!appActive && !HeadlessRunner.active)
+                    active = false;
+            }
+            return false;
+        }
+    }
+    /** The headless runner is done: stops the service unless the app window's own run still uses it. */
+    static void runnerDone(Context c) {
+        synchronized (PocketService.class) {
+            if (appActive)
+                return;
+            active = false;
+        }
         try {
             c.stopService(new Intent(c, PocketService.class));
         } catch (Exception ignored) {
@@ -109,10 +164,18 @@ public final class PocketService extends Service {
             else
                 startForeground(ID, n);
         } catch (Exception e) {
+            if (intent != null && ACTION_RUN.equals(intent.getAction()))
+                HeadlessRunner.couldNotStart(getApplicationContext()); // "Automation due" notification instead
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (intent != null && ACTION_RUN.equals(intent.getAction())) {
+            acquire();
+            HeadlessRunner.start(getApplicationContext());
+            return START_NOT_STICKY;
+        }
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            HeadlessRunner.stopRequested();
             Runnable r = onStop;
             if (r != null)
                 new Handler(Looper.getMainLooper()).post(r);
@@ -124,16 +187,21 @@ public final class PocketService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        acquire();
+        return START_NOT_STICKY;
+    }
+    private void acquire() {
         if (lock == null) {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocket:work");
             lock.setReferenceCounted(false);
             lock.acquire(3 * 60 * 60 * 1000L);
         }
-        return START_NOT_STICKY;
     }
     @Override
     public void onTimeout(int startId, int fgsType) {
+        // Android 15+ dataSync cap: a headless automation run in progress is stopped and recorded as failed
+        HeadlessRunner.timedOut();
         stopSelf();
     }
     @Override

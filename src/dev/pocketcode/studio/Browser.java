@@ -927,8 +927,7 @@ final class Browser {
             + "without it.\n\nBe proactive, for any kind of task (not only email): when something would clearly benefit from "
             + "coming back to it later (a daily digest, watching a price or a build, a reminder, a weekly check, following up "
             + "on something that isn't ready yet), offer it once with the question tool (what it does and when) and create it "
-            + "if the user agrees. Write each automation prompt self-contained, and in a run compare with what earlier runs in "
-            + "this conversation reported: lead with what is new or needs action, say briefly when nothing changed. Don't "
+            + "if the user agrees. Write each automation prompt self-contained. Don't "
             + "offer for one-off tasks or offer again after a no. After creating, confirm in one short line: the chat shows it "
             + "as a card they can tap to edit. `owlbit_automation_list/update/delete` "
             + "manage them. `owlbit_projects_list`, `owlbit_project_create`, `owlbit_chats_list`, `owlbit_chat_read` (other "
@@ -936,5 +935,11 @@ final class Browser {
             + "the user's projects and chats. To move this conversation into a project yourself: `owlbit_project_create` (if "
             + "needed), then `owlbit_chat_move` with your own id (your brain folder name). `owlbit_chat_rename` names a chat, "
             + "`owlbit_chat_delete` deletes one (only after the user confirms). `owlbit_models_list` / `owlbit_model_set` switch "
-            + "the model and `owlbit_settings_get` / `owlbit_settings_set` change app settings, only when the user asks.\n";
+            + "the model and `owlbit_settings_get` / `owlbit_settings_set` change app settings, only when the user asks.\n"
+            + "\nAutomation runs (an automation's scheduled prompt arriving in its conversation): your final message becomes "
+            + "a phone notification. Speak only when something is new, a decision or a deadline within 24 h needs the user, "
+            + "or a watched thing changed; otherwise answer exactly NO_REPLY and nothing else. Compare with what earlier "
+            + "runs in this conversation reported and never repeat it. Start with [urgent] only for time-critical items "
+            + "(or [low] for minor news). Lead with the point in one or two short sentences. Ask before sending, buying or "
+            + "deleting anything.\n";
 }

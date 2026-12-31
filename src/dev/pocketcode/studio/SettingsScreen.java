@@ -39,7 +39,7 @@ final class SettingsScreen {
             {"keyboard", "Keyboard Shortcuts", "Preferences", "View the keyboard shortcuts for a hardware keyboard.",
                     "keyboard shortcuts hardware enter ctrl"},
             {"notifications", "Notifications", "Preferences", "Manage your notification preferences.",
-                    "notifications sound volume enable"},
+                    "notifications sound volume enable quiet hours automation"},
             {"models", "Models", "Agent", "Choose the model the agent uses and connect model providers.",
                     "models default model provider api key custom endpoint refresh catalog"},
             {"usage", "Usage", "Agent", "Review token usage for this device.", "usage tokens quota turns reset"},
@@ -674,6 +674,8 @@ final class SettingsScreen {
                                     != android.content.pm.PackageManager.PERMISSION_GRANTED)
                         a.requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 41);
                 })));
+        a.divider(g);
+        quietHoursRow(g);
         android.os.PowerManager pm = (android.os.PowerManager) a.getSystemService(android.content.Context.POWER_SERVICE);
         boolean bgOk = pm.isIgnoringBatteryOptimizations(a.getPackageName());
         a.divider(g);
@@ -716,6 +718,47 @@ final class SettingsScreen {
         vol.addView(pct, a.lp(48, Ui.W));
         s.addView(a.settingRow("Volume", "Set the volume of agent sounds.", vol));
         pg.dialog.show();
+    }
+
+    /** "Quiet hours": automation results post silently between two times (urgent ones still alert). */
+    void quietHoursRow(LinearLayout g) {
+        final TextView[] chips = new TextView[2];
+        final Runnable show = () -> {
+            String f = Prefs.str(Prefs.QUIET_FROM, ""), t = Prefs.str(Prefs.QUIET_TO, "");
+            boolean on = AutomationNotify.minutes(f) >= 0 && AutomationNotify.minutes(t) >= 0 && !f.equals(t);
+            chips[0].setText(on ? f + "\u2013" + t : "Off");
+            chips[1].setVisibility(on ? View.VISIBLE : View.GONE);
+        };
+        chips[0] = a.chip("Off", () -> {
+            int[] from = hm(Prefs.str(Prefs.QUIET_FROM, ""), 22), to = hm(Prefs.str(Prefs.QUIET_TO, ""), 7);
+            android.app.TimePickerDialog d1 = new android.app.TimePickerDialog(a, (tp, h1, m1) -> {
+                android.app.TimePickerDialog d2 = new android.app.TimePickerDialog(a, (tp2, h2, m2) -> {
+                    Prefs.put(Prefs.QUIET_FROM, String.format(Locale.ROOT, "%02d:%02d", h1, m1));
+                    Prefs.put(Prefs.QUIET_TO, String.format(Locale.ROOT, "%02d:%02d", h2, m2));
+                    show.run();
+                }, to[0], to[1], true);
+                d2.setTitle("Quiet until");
+                d2.show();
+            }, from[0], from[1], true);
+            d1.setTitle("Quiet from");
+            d1.show();
+        });
+        chips[1] = a.chip("Clear", () -> {
+            Prefs.put(Prefs.QUIET_FROM, "");
+            Prefs.put(Prefs.QUIET_TO, "");
+            show.run();
+        });
+        LinearLayout ctl = a.row();
+        ctl.addView(chips[0], a.lp(Ui.W, Ui.W));
+        a.gap(ctl, 6);
+        ctl.addView(chips[1], a.lp(Ui.W, Ui.W));
+        show.run();
+        g.addView(a.settingRow("Quiet hours", "Automation results arrive silently in this window. Urgent ones still alert.", ctl));
+    }
+    /** {hour, minute} of "HH:mm", or {defHour, 0}. */
+    private static int[] hm(String s, int defHour) {
+        int m = AutomationNotify.minutes(s);
+        return m < 0 ? new int[] {defHour, 0} : new int[] {m / 60, m % 60};
     }
 
     // =============================================================== Models

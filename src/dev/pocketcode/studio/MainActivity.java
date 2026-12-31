@@ -220,6 +220,7 @@ public final class MainActivity extends Workspace {
         if (project != null && tab == AGENT && !chatName.isEmpty() && unread().remove(key(project.root.getName(), chatName)))
             saveUnread();
         drainAutomations();
+        drainFollowUps();
     }
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -325,6 +326,7 @@ public final class MainActivity extends Workspace {
     void handleIntent(Intent intent) {
         if (intent == null)
             return;
+        if (intent.getBooleanExtra("followUps", false)) { intent.removeExtra("followUps"); drainFollowUps(); }
         String op = intent.getStringExtra("openProject"), oc = intent.getStringExtra("openChat");
         if (op != null && !op.isEmpty() && oc != null && !oc.isEmpty()) {
             intent.removeExtra("openProject");
@@ -434,6 +436,7 @@ public final class MainActivity extends Workspace {
                         submitText(t);
                     }
                     drainAutomations();
+                    drainFollowUps();
                 });
     }
     // ------------------------------------------------------------------ resume after restart
@@ -714,18 +717,112 @@ public final class MainActivity extends Workspace {
         MAIN_HANDLER.removeCallbacks(automationDrain);
         MAIN_HANDLER.postDelayed(automationDrain, 5000);
     }
+    // ------------------------------------------------------------------ follow-ups (notification replies)
+    /** Sends the next pending follow-up (FollowUps) into its conversation on the main thread; safe to call anytime. */
+    final Runnable followUpDrain = this::drainFollowUpsNow;
+    String followUpWaitTipped = "";
+    void drainFollowUps() {
+        MAIN_HANDLER.removeCallbacks(followUpDrain);
+        MAIN_HANDLER.post(followUpDrain);
+    }
+    /** Queues {@code text} as a follow-up prompt for {@code project}/{@code chat} and sends it as soon as the app is free. */
+    void runFollowUp(String project, String chat, String text) {
+        FollowUps.add(this, project, chat, text);
+        drainFollowUps();
+    }
+    private void retryFollowUps() {
+        MAIN_HANDLER.removeCallbacks(followUpDrain);
+        MAIN_HANDLER.postDelayed(followUpDrain, 5000);
+    }
+    void drainFollowUpsNow() {
+        if (isFinishing() || isDestroyed() || root == null || project == null || projects == null)
+            return;
+        JSONObject head = FollowUps.peek(this);
+        if (head == null)
+            return;
+        String fid = head.optString("id", ""), chat = head.optString("chat", ""), text = head.optString("text", "").trim();
+        String p = head.optString("project", "").trim();
+        String name = p.isEmpty() || !Project.valid(p) ? SCRATCH : p;
+        if (chat.isEmpty() || text.isEmpty() || !new File(new File(new File(projects, name), "chats"), chat).isFile()) {
+            FollowUps.remove(this, fid); // conversation gone: nothing to answer into
+            if (!chat.isEmpty() && !text.isEmpty())
+                tip("Couldn\u2019t send your reply: its conversation is gone");
+            drainFollowUps();
+            return;
+        }
+        // Same waits as drainAutomationsNow: never over a running reply, an engine job or anything already waiting.
+        if (running || !idle() || booting || pendingRun != null || pendingSubmit != null || !queued.isEmpty()
+                || !unsent.isEmpty() || VoiceCall.active != null) {
+            retryFollowUps();
+            return;
+        }
+        if (!online) {
+            long now = System.currentTimeMillis();
+            if (now - autoBootAt > 60000) {
+                autoBootAt = now;
+                boot();
+            }
+            retryFollowUps();
+            return;
+        }
+        boolean same = project.root.getName().equals(name) && chatName.equals(chat);
+        if (composer != null && ((resumed && composer.hasFocus()) || composer.getText().length() > 0)) {
+            if (!fid.equals(followUpWaitTipped)) {
+                followUpWaitTipped = fid;
+                tip("Your reply is sent when you send or clear your message");
+            }
+            retryFollowUps();
+            return;
+        }
+        if (!same)
+            openConversation(name, chat);
+        if (!project.root.getName().equals(name) || !chatName.equals(chat)) { // couldn't open it: don't loop
+            FollowUps.remove(this, fid);
+            tip("Couldn\u2019t open the conversation for your reply");
+            drainFollowUps();
+            return;
+        }
+        if (tab != AGENT) {
+            tab = AGENT;
+            render();
+        }
+        FollowUps.remove(this, fid);
+        submitText(text);
+        retryFollowUps(); // the next one waits for this run
+    }
     void drainAutomationsNow() {
         if (isFinishing() || isDestroyed() || root == null || project == null || projects == null)
             return;
         JSONObject head = AutomationQueue.peek(this);
-        if (head == null)
+        if (head == null) {
+            HeadlessRunner.release("app");
             return;
+        }
         String id = head.optString("id", "");
         long due = head.optLong("due", 0);
         JSONObject auto = AutomationReceiver.find(this, id);
         if (auto == null || auto.optString("prompt", "").trim().isEmpty()) { // deleted or empty: drop it
             AutomationQueue.remove(this, id, due);
             drainAutomations();
+            return;
+        }
+        // Off screen, queued runs go to the foreground service (HeadlessRunner) once this window is idle; on screen
+        // they run here, but never while a headless run is going (it holds the shared claim): wait for it.
+        if (!visible) {
+            if (!running && idle() && pendingRun == null) {
+                HeadlessRunner.release("app");
+                PocketService.runAutomations(this);
+            } else
+                retryAutomations();
+            return;
+        }
+        if (HeadlessRunner.active || !HeadlessRunner.claim("app")) {
+            String k = "bg:" + id + "@" + due;
+            if (!k.equals(autoWaitTipped)) {
+                autoWaitTipped = k;
+                tip("An automation is running in the background");
+            }
+            retryAutomations();
             return;
         }
         // One at a time, never over a running reply / engine job / anything already waiting to be sent.
@@ -5368,7 +5465,34 @@ public final class MainActivity extends Workspace {
         render();
         return true;
     }
+    /** The "waits for the background automation" tip was shown for this message. */
+    String headlessWaitTipped = "";
     void submitText(String text) {
+        // A headless automation run works in this project's staging folder: never start a second run over it.
+        if (project != null && HeadlessRunner.busyIn(project.root.getName())) {
+            String k = key(project.root.getName(), chatName);
+            if (composer != null)
+                composer.setText("");
+            draft = "";
+            if (!text.equals(headlessWaitTipped)) {
+                headlessWaitTipped = text;
+                tip("An automation is running in this project \u00b7 your message sends when it finishes");
+            }
+            MAIN_HANDLER.postDelayed(() -> {
+                if (isDestroyed() || project == null)
+                    return;
+                if (key(project.root.getName(), chatName).equals(k)) {
+                    submitText(text);
+                } else { // the user moved on: give the text back instead of sending it somewhere else
+                    draft = text;
+                    if (composer != null && composer.getText().length() == 0)
+                        composer.setText(text);
+                    tip("Message not sent: an automation was running");
+                }
+            }, 3000);
+            return;
+        }
+        headlessWaitTipped = "";
         if (coCommand(text) != null) {
             startCo(text);
             return;
@@ -5444,6 +5568,10 @@ public final class MainActivity extends Workspace {
         }
     }
     String transcript() {
+        return transcript(messages);
+    }
+    /** The conversation as "User: …/Assistant: …" text (after the last compaction summary), at most 12,000 chars. */
+    static String transcript(JSONArray messages) {
         StringBuilder b = new StringBuilder();
         int from = 0;
         for (int i = messages.length() - 1; i >= 0; i--) {
@@ -6288,19 +6416,47 @@ public final class MainActivity extends Workspace {
                         break;
                     }
                 }
-            summary = summary.replaceAll("\\s+", " ").trim();
-            if (summary.length() > 120)
-                summary = summary.substring(0, 119).trim() + "\u2026";
-            markAutomationResult(id, failed ? "failed" : "ok", summary);
+            // NO_REPLY = nothing new: recorded in the chat, card says so, no notification; [urgent]/[low] tags stripped
+            AutomationNotify.Parsed parsed = AutomationNotify.parse(summary);
+            boolean quiet = !failed && parsed.silent;
+            String card = (failed ? summary : parsed.text).replaceAll("\\s+", " ").trim();
+            if (quiet)
+                card = "Nothing new";
+            if (card.length() > 120)
+                card = card.substring(0, 119).trim() + "\u2026";
+            markAutomationResult(id, failed ? "failed" : quiet ? "quiet" : "ok", card);
+            if (quiet)
+                return true;
             JSONObject auto = AutomationReceiver.find(this, id);
             String name = auto == null ? "Automation" : auto.optString("name", "Automation");
-            String text = !summary.isEmpty() ? summary : failed ? "The run failed. Open the conversation for details."
-                                                                : "Finished. Open the conversation to see the result.";
-            alertUser(name, text, false, proj, chat, 1000 + (id.hashCode() & 0xffff));
+            if (resumed && same && tab == AGENT) // the result is on screen already
+                return true;
+            AutomationNotify.post(this, id, proj, chat, name, summary, failed);
             return true;
         } catch (Exception e) {
             return false;
         }
+    }
+    /**
+     * HeadlessRunner wrote {@code proj}/{@code chat} on disk (and already added it to the stored unread set): bring an
+     * open window up to date, so its in-memory copy never overwrites the headless result on its next save.
+     */
+    static void headlessWrote(String proj, String chat) {
+        MAIN_HANDLER.post(() -> {
+            MainActivity a = live;
+            if (a == null || a.isDestroyed() || a.prefs == null)
+                return;
+            boolean viewing = a.resumed && a.tab == AGENT && a.project != null && a.project.root.getName().equals(proj)
+                    && a.chatName.equals(chat);
+            if (viewing ? a.unread().remove(key(proj, chat)) : a.unread().add(key(proj, chat)))
+                a.saveUnread();
+            if (a.project != null && a.project.root.getName().equals(proj) && a.chatName.equals(chat) && !a.running
+                    && !a.busy) {
+                a.readChat(chat);
+                if (a.tab == AGENT || a.tab == HOME)
+                    a.render();
+            }
+        });
     }
     /** Writes the result of an automation's last run onto it (lastStatus, lastEnded, lastSummary). */
     private void markAutomationResult(String id, String status, String summary) {
