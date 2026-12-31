@@ -90,6 +90,14 @@ changed. You review it on the bus and keep it, or throw it away.
 Owlbit needs Android 10 or newer. Phones use `Owlbit-v*-arm64.apk`; emulators and Chromebooks use
 `Owlbit-v*-x86_64.apk`. New versions install over old ones as long as both come from this page's releases.
 
+Want automatic updates? Add `https://github.com/ash-iir/owlbit` to [Obtainium](https://github.com/ImranR98/Obtainium)
+and it installs each new release for you.
+
+## Feedback
+
+Found a bug? [Open an issue](https://github.com/ash-iir/owlbit/issues/new/choose). Questions, ideas, or something
+cool you built on your phone? Share it in [Discussions](https://github.com/ash-iir/owlbit/discussions).
+
 ## Your code stays yours
 
 Projects, chats and settings live in the app's private storage, not on someone else's server. When you send a
