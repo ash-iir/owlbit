@@ -82,6 +82,7 @@ public final class MainActivity extends Workspace {
         Toolbox.ensure(this); // the agent's native developer tools (first run: ~37 MB, in the background)
         Toolbox.shims(this);
         Toolbox.watchOpens(this); // links the agent's tools open (OAuth sign-ins) go to the phone's browser
+        Browser.shower = this::handoffPage; // the agent's browser hands a page to the user
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
         if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once
@@ -418,6 +419,8 @@ public final class MainActivity extends Workspace {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        if (Browser.shower != null)
+            Browser.shower = null;
         // A run in progress keeps going in the foreground service; only an idle app tears the engine down.
         boolean working = running || busy;
         if (engine != null && !working)
@@ -2491,6 +2494,8 @@ public final class MainActivity extends Workspace {
             at = stream.indexOfChild(thinking);
         // queued bubbles stay last (before thinking)
         stream.addView(v, at, p);
+        if (stream.isLaidOut()) // live additions rise in; a full render (not laid out yet) appears at once
+            enter(v, 0, 10, 240);
     }
     /** The current "Worked" group (made when the last thing in the chat isn't one). */
     void ensureGroup(long start) {
@@ -2585,6 +2590,8 @@ public final class MainActivity extends Workspace {
                 groupStart = st;
             l = runningView(tool, target, st);
             groupBody.addView((View) l[0], margin(F, W, 0, 1, 0, 1));
+            if (groupBody.isLaidOut())
+                enter((View) l[0], 0, 4, 180);
             liveTools.put(id, l);
             groupLabel();
             if (!ticking) {
@@ -5201,6 +5208,132 @@ public final class MainActivity extends Workspace {
             return ((JSONObject) o).optString("label", ((JSONObject) o).optString("value"));
         return String.valueOf(o);
     }
+
+    /**
+     * The agent's browser hands a page to the user (log in, captcha, approval): a full-screen in-app browser with the
+     * agent's reason and Done. Completes with the page the user finished on, or null when they close it.
+     */
+    java.util.concurrent.CompletableFuture<String> handoffPage(String url, String reason) {
+        java.util.concurrent.CompletableFuture<String> done = new java.util.concurrent.CompletableFuture<>();
+        runOnUiThread(() -> {
+            try {
+                Dialog d = new Dialog(this, android.R.style.Theme_Black_NoTitleBar);
+                Window w = d.getWindow();
+                if (w != null) {
+                    w.setStatusBarColor(BG);
+                    w.setNavigationBarColor(BG);
+                    if (Build.VERSION.SDK_INT >= 30)
+                        w.setDecorFitsSystemWindows(false);
+                    w.setWindowAnimations(sheetAnim());
+                }
+                LinearLayout box = col();
+                box.setBackgroundColor(BG);
+                box.setOnApplyWindowInsetsListener((v, insets) -> {
+                    int[] i = insetsOf(insets, true);
+                    v.setPadding(i[0], i[1], i[2], i[3]);
+                    return Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
+                });
+                LinearLayout bar = row();
+                bar.setGravity(Gravity.CENTER_VERTICAL);
+                bar.setPadding(dp(6), dp(6), dp(12), dp(8));
+                View close = iconButton("close", "Close", () -> {
+                    if (!done.isDone())
+                        done.complete(null);
+                    d.dismiss();
+                });
+                bar.addView(close, lp(42, 42));
+                gap(bar, 4);
+                LinearLayout txt = col();
+                TextView why = label(reason.isEmpty() ? "The agent needs you on this page" : reason, ts(14), TEXT);
+                why.setMaxLines(2);
+                why.setEllipsize(TextUtils.TruncateAt.END);
+                txt.addView(why);
+                gap(txt, 2);
+                TextView where = label(Uri.parse(url).getHost() == null ? url : Uri.parse(url).getHost(), ts(12), MUTED);
+                oneLine(where);
+                txt.addView(where);
+                bar.addView(txt, weight(0, W));
+                gap(bar, 10);
+                android.webkit.WebView web = new android.webkit.WebView(this);
+                TextView ok = primary("Done", () -> {
+                    String at = web.getUrl();
+                    if (!done.isDone())
+                        done.complete(at == null || at.isEmpty() ? url : at);
+                    d.dismiss();
+                });
+                bar.addView(ok);
+                box.addView(bar, lp(F, W));
+                FrameLayout track = new FrameLayout(this);
+                track.setBackgroundColor(LINE);
+                View progress = new View(this);
+                progress.setBackgroundColor(ACCENT);
+                track.addView(progress, new FrameLayout.LayoutParams(0, F));
+                box.addView(track, lp(F, 2));
+                android.webkit.WebSettings ws = web.getSettings();
+                ws.setJavaScriptEnabled(true);
+                ws.setDomStorageEnabled(true);
+                ws.setDatabaseEnabled(true);
+                ws.setLoadWithOverviewMode(true);
+                ws.setUseWideViewPort(true);
+                ws.setBuiltInZoomControls(true);
+                ws.setDisplayZoomControls(false);
+                ws.setSupportMultipleWindows(false);
+                android.webkit.CookieManager.getInstance().setAcceptCookie(true);
+                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+                web.setBackgroundColor(0xffffffff);
+                web.setWebViewClient(new android.webkit.WebViewClient() {
+                    @Override
+                    public void onPageStarted(android.webkit.WebView v, String u, Bitmap f) {
+                        Uri p = Uri.parse(u);
+                        where.setText(p.getHost() == null ? u : p.getHost());
+                    }
+                });
+                web.setWebChromeClient(new android.webkit.WebChromeClient() {
+                    @Override
+                    public void onProgressChanged(android.webkit.WebView v, int pct) {
+                        int target = track.getWidth() * pct / 100;
+                        ValueAnimator a = ValueAnimator.ofInt(progress.getWidth(), target);
+                        a.setDuration(180);
+                        a.addUpdateListener(x -> {
+                            ViewGroup.LayoutParams lp = progress.getLayoutParams();
+                            lp.width = (int) x.getAnimatedValue();
+                            progress.setLayoutParams(lp);
+                        });
+                        a.start();
+                        progress.animate().alpha(pct >= 100 ? 0f : 1f).setDuration(pct >= 100 ? 400 : 120).start();
+                    }
+                });
+                box.addView(web, weight(F, 0));
+                d.setContentView(box);
+                d.setOnKeyListener((dlg, key, ev) -> {
+                    if (key == KeyEvent.KEYCODE_BACK && ev.getAction() == KeyEvent.ACTION_UP) {
+                        if (web.canGoBack())
+                            web.goBack();
+                        else {
+                            if (!done.isDone())
+                                done.complete(null);
+                            d.dismiss();
+                        }
+                        return true;
+                    }
+                    return false;
+                });
+                d.setOnDismissListener(x -> {
+                    if (!done.isDone())
+                        done.complete(null);
+                    web.stopLoading();
+                    web.destroy();
+                });
+                web.loadUrl(url);
+                d.show();
+                enter(bar, 0, -6, 260);
+                alertUser("Your turn in the browser", reason.isEmpty() ? Uri.parse(url).getHost() : reason, true);
+            } catch (Exception e) {
+                done.complete(null);
+            }
+        });
+        return done;
+    }
     /** Selection mark drawn like the app's radio sheet (circle) or checkbox (rounded square with a tick). */
     View selMark(boolean multi, boolean[] on) {
         return new View(this) {
@@ -5471,6 +5604,8 @@ public final class MainActivity extends Workspace {
             actions.addView(next);
             c.addView(actions, lp(F, W));
             refresh.run();
+            for (int k = 1; k < c.getChildCount(); k++) // each step slides in softly
+                enter(c.getChildAt(k), 0, 6, 160 + Math.min(k, 6) * 25);
         };
         if (n == 0) {
             ap.answer.complete(false);
@@ -5491,6 +5626,7 @@ public final class MainActivity extends Workspace {
             c.addView(done);
             c.setBackground(null);
             c.setPadding(dp(6), dp(2), dp(6), dp(2));
+            enter(done, 0, -4, 200);
         }));
         return c;
     }
