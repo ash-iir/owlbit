@@ -22,7 +22,7 @@ final class Privacy {
     private static final Pattern YES = Pattern.compile(
             "(?i)(improve (the|this) model|used (for|in) (model )?training|for training|to train|improve \\S+ products)");
     private static final Pattern NO = Pattern.compile("(?i)(not used|does not use|do not use|never used|won.t be used)");
-    private static volatile Set<String> names = Collections.emptySet();
+    private static volatile Map<String, String> notes = Collections.emptyMap();
     private static volatile boolean loaded, fetching;
 
     private Privacy() {
@@ -30,7 +30,18 @@ final class Privacy {
 
     /** True when OpenCode says this model's data may be used for training. */
     static boolean trains(Catalog.Model m) {
-        return m != null && m.provider.id.equals("opencode") && names.contains(key(m.name));
+        return m != null && m.provider.id.equals("opencode") && notes.containsKey(key(m.name));
+    }
+
+    /** OpenCode's own sentence about this model's data, for the label's details. */
+    static String note(Catalog.Model m) {
+        String n = m == null ? null : notes.get(key(m.name));
+        return n == null || n.isEmpty() ? label() + "." : n;
+    }
+
+    /** Shows OpenCode's sentence for this model (tap on the label). */
+    static void show(Ui ui, Catalog.Model m) {
+        ui.alert(label(), m.name + "\n\n\u201c" + note(m) + "\u201d\n\nFrom OpenCode's model privacy notes, checked every few hours.");
     }
 
     static String label() {
@@ -43,7 +54,7 @@ final class Privacy {
         if (!loaded) {
             loaded = true;
             try {
-                names = read(f);
+                notes = read(f);
             } catch (Exception ignored) {
             }
         }
@@ -54,16 +65,16 @@ final class Privacy {
             try {
                 for (String src : SOURCES) {
                     try {
-                        Set<String> got = parse(get(src));
+                        Map<String, String> got = parse(get(src));
                         if (got.isEmpty())
                             continue;
                         File tmp = new File(f.getPath() + ".tmp");
                         try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), "UTF-8")) {
-                            for (String n : got)
-                                w.write(n + "\n");
+                            for (Map.Entry<String, String> e : got.entrySet())
+                                w.write(e.getKey() + "\t" + e.getValue().replace('\t', ' ') + "\n");
                         }
                         if (tmp.renameTo(f))
-                            names = got;
+                            notes = got;
                         break;
                     } catch (Exception ignored) {
                     }
@@ -74,14 +85,16 @@ final class Privacy {
         }, "owl-privacy").start();
     }
 
-    private static Set<String> read(File f) throws IOException {
-        Set<String> s = new HashSet<>();
+    private static Map<String, String> read(File f) throws IOException {
+        Map<String, String> s = new HashMap<>();
         if (!f.isFile())
             return s;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"))) {
             for (String l; (l = r.readLine()) != null;)
-                if (!l.trim().isEmpty())
-                    s.add(l.trim());
+                if (!l.trim().isEmpty()) {
+                    int t = l.indexOf('\t');
+                    s.put((t < 0 ? l : l.substring(0, t)).trim(), t < 0 ? "" : l.substring(t + 1).trim());
+                }
         }
         return s;
     }
@@ -103,7 +116,7 @@ final class Privacy {
     }
 
     /** Reads list items ("Name: text" or "Name is ... text") from the docs (Markdown or HTML). */
-    static Set<String> parse(String doc) {
+    static Map<String, String> parse(String doc) {
         String t = doc;
         if (t.contains("<li")) { // HTML page: one item per line, tags removed
             t = t.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ")
@@ -113,7 +126,7 @@ final class Privacy {
                     .replace("&amp;", "&").replace("&#39;", "'").replace("&rsquo;", "'").replace("&nbsp;", " ")
                     .replace("&quot;", "\"");
         }
-        Set<String> out = new HashSet<>();
+        Map<String, String> out = new HashMap<>();
         for (String line : t.split("\n")) {
             line = line.trim();
             if (!line.startsWith("- ") && !line.startsWith("* "))
@@ -135,7 +148,8 @@ final class Privacy {
                 continue;
             for (String sentence : text.split("(?<=[.;])\\s+")) {
                 if (YES.matcher(sentence).find() && !NO.matcher(sentence).find()) {
-                    out.add(key(name));
+                    if (!out.containsKey(key(name)))
+                        out.put(key(name), sentence.trim());
                     break;
                 }
             }

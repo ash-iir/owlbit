@@ -5573,7 +5573,9 @@ public final class MainActivity extends Workspace {
             if (!levels.contains(lv))
                 lv = defaultEffort(m);
             if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
-                r.addView(label("Trains on data", ts(11.5f), YELLOW));
+                TextView tr = label("Trains on data", ts(11.5f), YELLOW);
+                press(tr, 0, 6, 0, () -> Privacy.show(this, m));
+                r.addView(tr);
                 gap(r, 8);
             }
             if (m.free() || Limits.resetAt(m.full) > 0) { // "Limit · back 09:40" while limited, else "Free"
@@ -8253,9 +8255,10 @@ public final class MainActivity extends Workspace {
                 oneLine(id);
                 info.addView(id, lp(F, 20));
                 if (Privacy.trains(m)) { // from OpenCode's own privacy notes, refreshed automatically
-                    TextView tr = label(Privacy.label(), 11.5f, YELLOW);
+                    TextView tr = label(Privacy.label() + "  \u24d8", 11.5f, YELLOW);
                     oneLine(tr);
-                    info.addView(tr, lp(F, 18));
+                    press(tr, 0, 6, 0, () -> Privacy.show(MainActivity.this, m));
+                    info.addView(tr, lp(W, 18));
                 }
                 h.addView(info, weight(0, W));
                 gap(h, 5);
