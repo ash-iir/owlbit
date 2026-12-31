@@ -160,6 +160,14 @@ final class SettingsScreen {
                          : MainActivity.firstLine(a.diagnostic),
                 a.online ? status : a.chip("Diagnostics", a::showDiagnostic)));
         a.divider(card);
+        TextView[] rep = {null};
+        rep[0] = a.chip("Report", () -> a.reportError("Manual report from Settings", rep[0]));
+        card.addView(a.settingRow("Report a problem", "Send logs to Owlbit's GitHub issues.", rep[0]));
+        a.divider(card);
+        TextView[] out = {null};
+        out[0] = a.chip("Sign out", () -> out[0].setText(a.githubSignOut() ? "Signed out" : "Try again"));
+        card.addView(a.settingRow("GitHub sign-in", "Sign the app's browser out of GitHub.", out[0]));
+        a.divider(card);
         card.addView(a.settingRow("Open source notices", "Licenses for the bundled engine and libraries.",
                 a.chip("View", this::licenses)));
         return card;

@@ -5441,6 +5441,28 @@ public final class MainActivity extends Workspace {
         }), lp(F, 48));
         d.show();
     }
+    /** Removes github.com cookies from the app's browser (the next report asks for sign-in again). */
+    boolean githubSignOut() {
+        android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+        for (String u : new String[] {"https://github.com", "https://www.github.com", "https://api.github.com",
+                "https://avatars.githubusercontent.com"}) {
+            String all = cm.getCookie(u);
+            if (all == null) continue;
+            for (String kv : all.split(";")) {
+                String name = kv.split("=", 2)[0].trim();
+                if (name.isEmpty()) continue;
+                for (String dom : new String[] {"", "; Domain=.github.com", "; Domain=github.com"})
+                    for (String path : new String[] {"; Path=/"}) {
+                        String pre = name.startsWith("__Host-") ? "" : dom;
+                        cm.setCookie(u, name + "=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT" + path + pre
+                                + (name.startsWith("__Host-") || name.startsWith("__Secure-") ? "; Secure" : ""));
+                    }
+            }
+        }
+        cm.flush();
+        String left = cm.getCookie("https://github.com");
+        return left == null || !left.contains("logged_in=yes");
+    }
     void sendReport(String error, TextView chip, String model, String endpoint, boolean device, boolean logs,
             boolean showModel) {
         chip.setTag("busy");
