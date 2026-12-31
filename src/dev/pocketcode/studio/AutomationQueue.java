@@ -5,7 +5,7 @@ import org.json.*;
 
 /**
  * Persisted queue of automation runs waiting to start (SharedPreferences key {@link #KEY}). Entries are
- * {id, due, late}: AutomationReceiver adds one when an alarm fires or a run was missed, "Run now" adds one with
+ * {id, due, late, context?}: AutomationReceiver adds one when an alarm fires or a run was missed, "Run now" adds one with
  * due = now; MainActivity.drainAutomations() starts them one at a time and removes each once its prompt is in
  * its conversation. Survives process death, so a run is never lost between the alarm and the app being ready.
  */
@@ -27,6 +27,11 @@ final class AutomationQueue {
 
     /** Queues a run of automation {@code id} that was due at {@code due} (millis); the same id+due is kept once. */
     static synchronized void add(Context c, String id, long due, boolean late) {
+        add(c, id, due, late, null);
+    }
+
+    /** As above, with an optional line (e.g. the notification that triggered it) appended to the run's prompt. */
+    static synchronized void add(Context c, String id, long due, boolean late, String context) {
         if (c == null || id == null || id.isEmpty())
             return;
         JSONArray arr = read(c);
@@ -36,11 +41,22 @@ final class AutomationQueue {
                 return;
         }
         try {
-            arr.put(new JSONObject().put("id", id).put("due", due).put("late", late));
+            JSONObject e = new JSONObject().put("id", id).put("due", due).put("late", late);
+            if (context != null && !context.trim().isEmpty())
+                e.put("context", context.trim());
+            arr.put(e);
         } catch (JSONException e) {
             return;
         }
         write(c, arr);
+    }
+
+    /** The automation's prompt with the queued entry's "context" line (if any) appended. */
+    static String withContext(String prompt, JSONObject head) {
+        String ctx = head == null ? "" : head.optString("context", "").trim();
+        if (ctx.isEmpty() || prompt == null || prompt.trim().isEmpty())
+            return prompt;
+        return prompt.trim() + "\n\n" + ctx;
     }
 
     /** The next run to start (earliest due, then oldest queued), or null when the queue is empty. */

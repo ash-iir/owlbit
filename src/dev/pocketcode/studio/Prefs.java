@@ -43,6 +43,8 @@ final class Prefs {
     // Plugins › Co mode: member models as "provider/model[#level]"; "" = same as chat model / same as co-workers
     static final String CO_MODEL = "ag.co.model";
     static final String CO_VERIFIER_MODEL = "ag.co.verifierModel";
+    // Settings › General › Memory: long-term memory across chats (MemoryStore / MemoryTools)
+    static final String MEMORY = "memory.enabled";          // boolean, default true
     // Usage (accumulated from step_finish token counts)
     static final String USAGE_IN = "ag.usage.in", USAGE_OUT = "ag.usage.out", USAGE_TURNS = "ag.usage.turns"; // long, long, int
 

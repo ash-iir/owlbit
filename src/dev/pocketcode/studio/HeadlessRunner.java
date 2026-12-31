@@ -234,11 +234,13 @@ final class HeadlessRunner {
             halt = true;
             return false;
         }
+        text = AutomationQueue.withContext(text, head); // e.g. the notification that triggered it
         Project project = new Project(projects, name);
         Project.mkdir(chats);
         String chat = exists ? wanted : System.currentTimeMillis() + ".json";
         File file = Project.child(chats, chat);
         long startedAt = System.currentTimeMillis();
+        String runHeader = AutomationRun.header(auto, auto.optLong("lastRun", 0)); // before this run stamps lastRun
         String fname = name, fchat = chat;
         AutomationStore.mutate(c, id, x -> x.put("lastRun", startedAt).put("project", fname).put("chat", fchat));
         AutomationReceiver.clearNotification(c, id);
@@ -282,7 +284,7 @@ final class HeadlessRunner {
             if (!t.isEmpty())
                 prompt.append("Context from earlier in this conversation:\n").append(t).append("\n---\n\n");
         }
-        prompt.append(body);
+        prompt.append(runHeader).append(body); // engine only: the chat shows the plain prompt
 
         // note + prompt go into the conversation first (as runPrompt + send save them before the reply)
         JSONObject noteMsg = msg("note", note), userMsg = msg("user", text);
@@ -528,12 +530,15 @@ final class HeadlessRunner {
                     break;
                 }
             }
+        // watch: counts the run, stops it after maxRuns or a reply with [done]
+        boolean watchStopped = AutomationRun.finished(c, id, failed || stopped ? "" : summary);
+        summary = AutomationRun.stripDone(summary);
         summary = summary.replaceAll("\\s+", " ").trim();
         if (summary.length() > 120)
             summary = summary.substring(0, 119).trim() + "\u2026";
         boolean bad = failed || stopped;
         long ended = System.currentTimeMillis();
-        String sum = summary;
+        String sum = watchStopped ? (summary.isEmpty() ? "Stopped watching" : summary + " \u00b7 stopped watching") : summary;
         AutomationStore.mutate(c, id, x -> x.put("lastStatus", bad ? "failed" : "ok").put("lastEnded", ended)
                 .put("lastSummary", sum));
         String shown = !summary.isEmpty() ? summary : bad ? "The run failed. Open the conversation for details."

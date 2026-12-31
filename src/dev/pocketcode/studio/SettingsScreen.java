@@ -31,7 +31,7 @@ final class SettingsScreen {
     static final String[][] NAV = {
             {"general", "General", "Preferences",
                     "Configure your interface layout, chat input, application behavior, and workspace defaults.",
-                    "plan review policy queued messages steer messages while running enter to send prevent sleep input box agent behavior application"},
+                    "plan review policy queued messages steer messages while running enter to send prevent sleep input box agent behavior application memory remember long-term facts forget"},
             {"appearance", "Appearance", "Preferences", "Configure the agent's visual theme and display preferences.",
                     "conversation steps verbose language theme dark contrast font size context quota indicator"},
             {"voice", "Voice", "Preferences", "Experimental · Configure voice input and dictation preferences.",
@@ -236,7 +236,7 @@ final class SettingsScreen {
         }
     }
 
-    /** Open one page directly: "general","appearance","voice","keyboard","notifications","models","usage","permissions","browser","environments","account","feedback","tools". */
+    /** Open one page directly: "general","appearance","voice","keyboard","notifications","models","usage","permissions","browser","environments","account","feedback","tools","memory". */
     void show(String page) {
         switch (page == null ? "" : page) {
             case "general": general(); break;
@@ -250,6 +250,7 @@ final class SettingsScreen {
             case "tools": toolPermissions(); break;
             case "browser": browser(); break;
             case "environments": environments(); break;
+            case "memory": new MemoryScreen(a).show(); break;
             case "feedback": open(FEEDBACK_URL); break;
             default: show(); break;
         }
@@ -354,6 +355,8 @@ final class SettingsScreen {
                 "Choose whether the agent waits for you to review its implementation plan before making changes.",
                 a.dropdown(new String[] {"Always Ask", "Always Proceed"}, index(review, Prefs.str(Prefs.PLAN_REVIEW, "ask")),
                         i -> Prefs.put(Prefs.PLAN_REVIEW, review[i]))));
+        a.divider(agent);
+        agent.addView(new MemoryScreen(a).row());
 
         section(c, "Application", null);
         LinearLayout app = card(c);
@@ -690,6 +693,11 @@ final class SettingsScreen {
                         a.tip("Not available on this phone");
                     }
                 })));
+        a.divider(g);
+        g.addView(a.settingRow("Notification access",
+                "Lets automations run when a notification arrives and the agent read recent notifications when you ask.",
+                NotifyWatcher.granted(a) ? a.label("Allowed", a.ts(13.5f), Ui.GREEN)
+                        : a.chip("Allow", () -> NotifyWatcher.openSettings(a))));
         section(c, "Sound", null);
         LinearLayout s = card(c);
         s.addView(a.settingRow("Enable sounds for agent", "Play a sound when your action is needed or the agent finishes.",

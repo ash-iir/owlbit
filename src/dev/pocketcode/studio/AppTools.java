@@ -17,6 +17,12 @@ final class AppTools {
         return new File(app.getFilesDir(), "projects");
     }
 
+    /** Schema of the watch fields (automation_create/update). */
+    private static final String WATCH_PROPS =
+            "\"every\":{\"type\":\"string\",\"enum\":[\"15m\",\"30m\",\"1h\",\"3h\",\"6h\",\"12h\"],\"description\":\"watch: how often it checks (default 1h)\"},"
+            + "\"url\":{\"type\":\"string\",\"description\":\"watch (optional): http(s) page the app fetches each interval; the AI runs only when its text changed. Empty string removes it\"},"
+            + "\"maxRuns\":{\"type\":\"integer\",\"description\":\"watch (optional): stop after this many AI runs; 0 = no limit\"},";
+
     private static JSONObject tool(String name, String desc, String props, String... req) throws JSONException {
         JSONObject schema = new JSONObject("{\"type\":\"object\",\"properties\":{" + props + "}}");
         if (req.length > 0) schema.put("required", new JSONArray(Arrays.asList(req)));
@@ -30,23 +36,31 @@ final class AppTools {
                     "Schedule a prompt to run by itself (e.g. 'every day at 08:00 read my email and summarize it'). "
                             + "At that time the app opens and runs it in this same conversation, so its results arrive here (fully by itself when 'Display over other apps' is allowed, otherwise via a notification the user taps). Use this "
                             + "whenever the user asks for something daily/weekly/hourly; never promise recurring work "
-                            + "without it. Returns the automation id.",
+                            + "without it. For 'tell me when X changes / is back in stock / is released / drops below…' use "
+                            + "schedule 'watch': it checks every 'every' (15m..12h) and speaks only on a change (NO_REPLY "
+                            + "otherwise). With 'url' the app itself fetches that page each interval and wakes you only "
+                            + "when its text changed (cheap: no AI run while it is unchanged); without url each interval "
+                            + "is a normal run. A watch stops itself after 'maxRuns' or when a run's reply contains [done]. "
+                            + "Returns the automation id.",
                     "\"name\":{\"type\":\"string\",\"description\":\"Short title\"},"
                             + "\"prompt\":{\"type\":\"string\",\"description\":\"Full instruction the agent gets each run; self-contained\"},"
-                            + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"manual\"]},"
+                            + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"watch\",\"manual\"]},"
+                            + WATCH_PROPS
                             + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h, phone's local time (daily/weekly)\"},"
                             + "\"day\":{\"type\":\"string\",\"description\":\"Weekday for weekly, e.g. Monday\"},"
                             + "\"project\":{\"type\":\"string\",\"description\":\"Project to run in (default: current scratch)\"},"
-                            + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"Default true: each run reports into this conversation (a new one named after the automation if it was deleted). false: a new conversation each run\"}",
+                            + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"Default true: each run reports into this conversation (a new one named after the automation if it was deleted). false: a new conversation each run\"},"
+                            + NotificationTools.TRIGGER_SCHEMA,
                     "name", "prompt", "schedule"));
             a.put(tool("automation_list", "List the user's automations with id, schedule, next/last run and where runs go.", ""));
             a.put(tool("automation_update", "Change an automation (any field of automation_create, or enabled).",
                     "\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},"
-                            + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"manual\"]},"
+                            + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"watch\",\"manual\"]},"
+                            + WATCH_PROPS
                             + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h\"},\"day\":{\"type\":\"string\",\"description\":\"Weekday, e.g. Monday or Mon\"},"
                             + "\"project\":{\"type\":\"string\",\"description\":\"Existing project, or empty for Conversations\"},"
                             + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"true: runs report into its conversation; false: a new conversation each run\"},"
-                            + "\"enabled\":{\"type\":\"boolean\"}",
+                            + "\"enabled\":{\"type\":\"boolean\"}," + NotificationTools.TRIGGER_SCHEMA,
                     "id"));
             a.put(tool("automation_delete", "Delete an automation by id.", "\"id\":{\"type\":\"string\"}", "id"));
             a.put(tool("projects_list", "List the user's projects and how many chats each has.", ""));
@@ -78,12 +92,20 @@ final class AppTools {
             a.put(tool("settings_set", "Change one app setting (only when the user asks). Keys and values from settings_get. "
                             + "Permission presets (Review/Auto/Yolo) and rules are not changeable here.",
                     "\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}", "key", "value"));
+            JSONArray nt = NotificationTools.tools(); for (int i = 0; i < nt.length(); i++) a.put(nt.get(i));
         } catch (JSONException ignored) {
         }
+        { JSONArray m = MemoryTools.tools(); for (int i = 0; i < m.length(); i++) a.put(m.opt(i)); }
+        JSONArray phone = PhoneTools.tools();
+        for (int i = 0; i < phone.length(); i++) a.put(phone.opt(i));
         return a;
     }
 
     static JSONObject call(String name, JSONObject a) {
+        if (name.startsWith("owlbit_memory_") || name.startsWith("memory_")) return MemoryTools.call(name, a);
+        if (name.startsWith("phone_") || name.startsWith("owlbit_phone_"))
+            return PhoneTools.call(name, a);
+        if (name.startsWith("notifications_") || name.startsWith("owlbit_notifications_")) return NotificationTools.call(name, a);
         try {
             switch (name) {
             case "automation_create": return automationCreate(a);
@@ -146,7 +168,13 @@ final class AppTools {
         long last = o.optLong("lastRun", 0);
         return o.optString("id") + "  " + o.optString("name") + "  [" + o.optString("schedule")
                 + ("daily".equals(o.optString("schedule")) || "weekly".equals(o.optString("schedule")) ? " " + o.optString("time") : "")
-                + ("weekly".equals(o.optString("schedule")) ? " day " + o.optInt("day") : "") + "]"
+                + ("weekly".equals(o.optString("schedule")) ? " day " + o.optInt("day") : "")
+                + (AutomationRun.isWatch(o) ? " every " + AutomationRun.every(o)
+                        + (AutomationRun.url(o).isEmpty() ? "" : " url " + AutomationRun.url(o))
+                        + (o.optInt("maxRuns", 0) > 0 ? " maxRuns " + o.optInt("maxRuns") + " (done " + o.optInt("runCount", 0) + ")" : "")
+                        + (o.optLong("lastChecked", 0) > 0 ? " lastChecked " + new java.text.SimpleDateFormat("EEE HH:mm", Locale.ROOT).format(new Date(o.optLong("lastChecked"))) : "")
+                        : "") + "]"
+                + (o.optJSONObject("trigger") != null ? "  trigger: " + o.optJSONObject("trigger") : "")
                 + (o.optBoolean("enabled", true) ? "" : " (paused)")
                 + (next > 0 ? "  next: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(next)) : "")
                 + (last > 0 ? "  last: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(last)) : "  last: never")
@@ -156,15 +184,67 @@ final class AppTools {
                 + "\n    prompt: " + o.optString("prompt");
     }
 
+    static final String[] SCHEDULES = {"manual", "hourly", "daily", "weekly", AutomationRun.WATCH};
+    static final String SCHEDULE_ERROR = "schedule must be daily, weekly, hourly, watch or manual";
+
+    /** Checks the watch fields (every, url, maxRuns) of a create/update call; null when fine. */
+    private static String watchError(JSONObject a) {
+        if (a.has("every") && AutomationRun.normEvery(a.optString("every")) == null)
+            return "every must be one of 15m, 30m, 1h, 3h, 6h, 12h";
+        if (a.has("url")) {
+            String u = a.optString("url").trim();
+            if (!u.isEmpty() && !u.matches("(?i)https?://\\S+"))
+                return "url must be an http(s) address";
+        }
+        if (a.has("maxRuns")) {
+            Object m = a.opt("maxRuns");
+            int n = a.optInt("maxRuns", -1);
+            if (!(m instanceof Number) && !String.valueOf(m).trim().matches("\\d+") || n < 0)
+                return "maxRuns must be a whole number (0 = no limit)";
+        }
+        return null;
+    }
+    /** Writes the watch fields given in a (validated); a new url drops the stored page hash and pending change. */
+    private static void applyWatch(JSONObject x, JSONObject a) throws JSONException {
+        if (a.has("every") || !x.has("every"))
+            x.put("every", a.has("every") ? AutomationRun.normEvery(a.optString("every")) : AutomationRun.every(x));
+        if (a.has("url")) {
+            String u = a.optString("url").trim();
+            if (!u.equals(AutomationRun.url(x))) {
+                x.remove("watchHash");
+                x.remove("watchPending");
+                x.remove("watchError");
+            }
+            if (u.isEmpty())
+                x.remove("url");
+            else
+                x.put("url", u);
+        }
+        if (a.has("maxRuns")) {
+            int n = a.optInt("maxRuns", 0);
+            if (n > 0)
+                x.put("maxRuns", n);
+            else
+                x.remove("maxRuns");
+            x.put("runCount", 0);
+        }
+    }
+
     private static JSONObject automationCreate(JSONObject a) throws Exception {
         String name = a.optString("name").trim(), prompt = a.optString("prompt").trim(), sch = a.optString("schedule", "daily");
         if (name.isEmpty() || prompt.isEmpty()) return WebAgent.error("name and prompt are required");
-        if (!Arrays.asList("manual", "hourly", "daily", "weekly").contains(sch)) return WebAgent.error("schedule must be daily, weekly, hourly or manual");
+        if (!Arrays.asList(SCHEDULES).contains(sch)) return WebAgent.error(SCHEDULE_ERROR);
+        String watchError = watchError(a);
+        if (watchError != null) return WebAgent.error(watchError);
         String project = a.optString("project").trim();
         if (!project.isEmpty() && !new File(projects(), project).isDirectory()) return WebAgent.error("No project named " + project);
         JSONObject o = new JSONObject().put("id", "a" + System.currentTimeMillis()).put("enabled", true).put("name", name)
                 .put("prompt", prompt).put("project", project).put("schedule", sch).put("time", time(a.optString("time")))
                 .put("day", day(a.optString("day"))).put("runsIn", a.has("sameChat") && !a.optBoolean("sameChat") ? "new" : "same");
+        if (AutomationRun.WATCH.equals(sch) || a.has("every") || a.has("url") || a.has("maxRuns"))
+            applyWatch(o, a);
+        JSONObject trig = NotificationTools.validTrigger(a.opt("trigger"));
+        if (trig != null) o.put("trigger", trig);
         // runs report back into the conversation the automation was made in
         String[] here = ui(m -> {
             String k = m.running && !m.runKey.isEmpty() ? m.runKey
@@ -184,7 +264,7 @@ final class AppTools {
                 + (auto ? "\nIt starts by itself at that time, even when the app is closed."
                         : "\nNote for the user: right now a run shows a notification they tap to start it. To run fully by "
                                 + "itself while the app is closed, they allow \"Display over other apps\" (Allow button "
-                                + "in Automations on the Home screen). Tell them this in one line."));
+                                + "in Automations on the Home screen). Tell them this in one line.") + NotificationTools.accessNote(o));
     }
 
     private static JSONObject automationList() {
@@ -203,8 +283,10 @@ final class AppTools {
         if (id.isEmpty() || AutomationStore.find(app, id) == null) return WebAgent.error("No automation with id " + id);
         // validate everything before writing anything
         final String sch = a.has("schedule") ? a.optString("schedule").trim().toLowerCase(Locale.ROOT) : null;
-        if (sch != null && !Arrays.asList("manual", "hourly", "daily", "weekly").contains(sch))
-            return WebAgent.error("schedule must be daily, weekly, hourly or manual");
+        if (sch != null && !Arrays.asList(SCHEDULES).contains(sch))
+            return WebAgent.error(SCHEDULE_ERROR);
+        final String watchError = watchError(a);
+        if (watchError != null) return WebAgent.error(watchError);
         final String tm = a.has("time") ? time(a.optString("time")) : null;
         final Integer dy = a.has("day") ? day(a.optString("day")) : null;
         final String project = a.has("project") ? a.optString("project").trim() : null;
@@ -216,6 +298,8 @@ final class AppTools {
             return WebAgent.error("name and prompt cannot be empty");
         final String runsIn = a.has("sameChat") ? (a.optBoolean("sameChat", true) ? "same" : "new") : null;
         final Boolean enabled = a.has("enabled") ? a.optBoolean("enabled") : null;
+        final boolean hasTrig = a.has("trigger");
+        final JSONObject trig = hasTrig ? NotificationTools.validTrigger(a.opt("trigger")) : null;
         JSONObject o = AutomationStore.mutate(app, id, x -> {
             if (name != null) x.put("name", name);
             if (prompt != null) x.put("prompt", prompt);
@@ -231,10 +315,14 @@ final class AppTools {
             }
             if (runsIn != null) x.put("runsIn", runsIn);
             if (enabled != null) x.put("enabled", enabled.booleanValue());
+            if ((sch != null && sch.equals(AutomationRun.WATCH)) || a.has("every") || a.has("url") || a.has("maxRuns"))
+                applyWatch(x, a);
+            if (hasTrig && trig == null) x.remove("trigger");
+            else if (trig != null) x.put("trigger", trig);
         });
         if (o == null) return WebAgent.error("No automation with id " + id);
         AutomationReceiver.schedule(app, o);
-        return WebAgent.text("Updated.\n" + describe(o));
+        return WebAgent.text("Updated.\n" + describe(o) + NotificationTools.accessNote(o));
     }
 
     private static JSONObject automationDelete(String id) throws Exception {

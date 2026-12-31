@@ -21,8 +21,8 @@ final class AutomationsScreen {
         if (list != null)
             fill();
     };
-    static final String[] SCHEDULES = {"manual", "hourly", "daily", "weekly"};
-    static final String[] SCHEDULE_LABELS = {"Manual", "Hourly", "Daily", "Weekly"};
+    static final String[] SCHEDULES = {"manual", "hourly", "daily", "weekly", AutomationRun.WATCH};
+    static final String[] SCHEDULE_LABELS = {"Manual", "Hourly", "Daily", "Weekly", "Watch (every \u2026)"};
     static final String[] DAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     static final String[] RUNS = {"same", "new"};
     static final String[] RUNS_LABELS = {"Its conversation (where it was made)", "New conversation each run"};
@@ -143,15 +143,29 @@ final class AutomationsScreen {
         }
     }
     static String scheduleText(JSONObject o) {
+        String on = NotifyWatcher.describe(o.optJSONObject("trigger")); // "On notification from WhatsApp"
+        if (!on.isEmpty())
+            return "manual".equals(o.optString("schedule", "manual")) ? on : on + "  \u00b7  " + scheduleText(stripTrigger(o));
         String s = o.optString("schedule", "manual");
         String t = o.optString("time", "09:00");
         if ("hourly".equals(s))
             return "Every hour";
         if ("daily".equals(s))
             return "Daily at " + t;
+        if (AutomationRun.WATCH.equals(s))
+            return "Watching every " + AutomationRun.every(o);
         if ("weekly".equals(s))
             return "Weekly on " + DAYS[Math.max(0, Math.min(6, o.optInt("day", 2) - 1))] + " at " + t;
         return "Manual";
+    }
+    private static JSONObject stripTrigger(JSONObject o) {
+        try {
+            JSONObject c = new JSONObject(o.toString());
+            c.remove("trigger");
+            return c;
+        } catch (JSONException e) {
+            return new JSONObject();
+        }
     }
     private View pill(String text, int color) {
         TextView p = a.label(text, a.sp(12.5f), color);
@@ -171,10 +185,13 @@ final class AutomationsScreen {
         a.oneLine(name);
         head.addView(name, a.weight(0, Ui.W));
         a.gap(head, 10);
-        head.addView(!enabled ? pill("Paused", Ui.YELLOW) : manual ? pill("Manual", Ui.NAV) : pill("Scheduled", Ui.BLUE));
+        boolean onNotify = o.optJSONObject("trigger") != null;
+        head.addView(!enabled ? pill("Paused", Ui.YELLOW) : manual && onNotify ? pill("On notification", Ui.BLUE)
+                : manual ? pill("Manual", Ui.NAV)
+                : AutomationRun.isWatch(o) ? pill("Watching", Ui.BLUE) : pill("Scheduled", Ui.BLUE));
         c.addView(head);
         a.gap(c, 6);
-        String meta = scheduleText(o) + "  ·  " + projectLabel(o.optString("project", ""));
+        String meta = scheduleText(o) + watchMeta(o) + "  ·  " + projectLabel(o.optString("project", ""));
         long next = AutomationReceiver.next(o, System.currentTimeMillis());
         if (next > 0)
             meta += "\nNext run " + new SimpleDateFormat("EEE d MMM, HH:mm", Locale.getDefault()).format(new Date(next));
@@ -368,6 +385,7 @@ final class AutomationsScreen {
         LinearLayout dayRow = a.settingRow("Day", null, a.dropdown(DAYS, Math.max(0, Math.min(6, day[0] - 1)), i -> day[0] = i + 1));
         View dayLine = new View(a);
         dayLine.setBackgroundColor(Ui.LINE);
+        WatchRows watch = new WatchRows(o);
         Runnable vis = () -> {
             boolean timed = "daily".equals(schedule[0]) || "weekly".equals(schedule[0]);
             boolean weekly = "weekly".equals(schedule[0]);
@@ -375,6 +393,7 @@ final class AutomationsScreen {
             timeLine.setVisibility(timed ? View.VISIBLE : View.GONE);
             dayRow.setVisibility(weekly ? View.VISIBLE : View.GONE);
             dayLine.setVisibility(weekly ? View.VISIBLE : View.GONE);
+            watch.show(AutomationRun.WATCH.equals(schedule[0]));
         };
         card.addView(a.settingRow("Schedule", "When it runs", a.dropdown(SCHEDULE_LABELS, index(SCHEDULES, schedule[0]), i -> {
             schedule[0] = SCHEDULES[i];
@@ -384,12 +403,14 @@ final class AutomationsScreen {
         card.addView(dayRow);
         card.addView(timeLine, new LinearLayout.LayoutParams(Ui.F, Math.max(1, a.dp(.8f))));
         card.addView(timeRow);
+        watch.attach(card);
         a.divider(card);
         final String[] runs = {o.optString("runsIn", "same")};
         card.addView(a.settingRow("Runs in", null, a.dropdown(RUNS_LABELS, index(RUNS, runs[0]), i -> runs[0] = RUNS[i])));
         vis.run();
         c.addView(card, a.lp(Ui.F, Ui.W));
         a.gap(c, 24);
+        final NotifyTriggerEditor notifyTrigger = NotifyTriggerEditor.add(a, c, o); // "When a notification arrives"
 
         LinearLayout bar = a.row();
         if (existing != null) {
@@ -408,10 +429,19 @@ final class AutomationsScreen {
                 a.tip("Name and prompt are required");
                 return;
             }
+            String watchProblem = watch.error(schedule[0]);
+            if (watchProblem == null)
+                watchProblem = notifyTrigger.error();
+            if (watchProblem != null) {
+                a.tip(watchProblem);
+                return;
+            }
             if (existing == null) {
                 try {
                     o.put("name", n).put("prompt", p).put("project", project[0]).put("schedule", schedule[0])
                             .put("time", time[0]).put("day", day[0]).put("runsIn", runs[0]);
+                    watch.apply(o, schedule[0]);
+                    notifyTrigger.apply(o);
                 } catch (JSONException e) {
                     return;
                 }
@@ -422,6 +452,8 @@ final class AutomationsScreen {
                 JSONObject cur = mutate(o.optString("id"), x -> {
                     x.put("name", n).put("prompt", p).put("project", project[0]).put("schedule", schedule[0])
                             .put("time", time[0]).put("day", day[0]).put("runsIn", runs[0]);
+                    watch.apply(x, schedule[0]);
+                    notifyTrigger.apply(x);
                     if (dropChat)
                         x.remove("chat");
                 });
@@ -438,5 +470,80 @@ final class AutomationsScreen {
         }));
         c.addView(bar, a.lp(Ui.F, Ui.W));
         pg.dialog.show();
+    }
+    // ------------------------------------------------------------- watch schedule (self-contained editor block)
+    /** The editor rows of a "watch" schedule: check interval and optional page URL (AutomationRun). */
+    private final class WatchRows {
+        final String[] every = new String[1];
+        final View line = new View(a), urlLine = new View(a);
+        final LinearLayout everyRow, urlBox;
+        final EditText url;
+
+        WatchRows(JSONObject o) {
+            every[0] = AutomationRun.every(o);
+            int sel = 2;
+            for (int i = 0; i < AutomationRun.EVERY.length; i++)
+                if (AutomationRun.EVERY[i].equals(every[0]))
+                    sel = i;
+            everyRow = a.settingRow("Check", "Speaks only when something changed",
+                    a.dropdown(AutomationRun.EVERY_LABELS, sel, i -> every[0] = AutomationRun.EVERY[i]));
+            urlBox = a.col();
+            urlBox.addView(a.settingRow("Page to watch (optional)",
+                    "The app checks this page itself and runs the prompt only when its text changed", null));
+            url = a.input("https://\u2026");
+            url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            url.setText(AutomationRun.url(o));
+            LinearLayout.LayoutParams lp = a.lp(Ui.F, Ui.W);
+            lp.setMargins(a.dp(12), 0, a.dp(12), a.dp(12));
+            urlBox.addView(url, lp);
+            line.setBackgroundColor(Ui.LINE);
+            urlLine.setBackgroundColor(Ui.LINE);
+        }
+        void attach(LinearLayout card) {
+            card.addView(line, new LinearLayout.LayoutParams(Ui.F, Math.max(1, a.dp(.8f))));
+            card.addView(everyRow);
+            card.addView(urlLine, new LinearLayout.LayoutParams(Ui.F, Math.max(1, a.dp(.8f))));
+            card.addView(urlBox);
+        }
+        void show(boolean on) {
+            int v = on ? View.VISIBLE : View.GONE;
+            line.setVisibility(v);
+            everyRow.setVisibility(v);
+            urlLine.setVisibility(v);
+            urlBox.setVisibility(v);
+        }
+        /** A problem to show instead of saving, or null. */
+        String error(String schedule) {
+            String u = url.getText().toString().trim();
+            if (AutomationRun.WATCH.equals(schedule) && !u.isEmpty() && !u.matches("(?i)https?://\\S+"))
+                return "The page to watch must start with http:// or https://";
+            return null;
+        }
+        /** Writes every/url for a watch schedule (a new url drops the stored page hash); other schedules keep them. */
+        void apply(JSONObject x, String schedule) throws JSONException {
+            if (!AutomationRun.WATCH.equals(schedule))
+                return;
+            String u = url.getText().toString().trim();
+            x.put("every", every[0]);
+            if (!u.equals(AutomationRun.url(x))) {
+                x.remove("watchHash");
+                x.remove("watchPending");
+                x.remove("watchError");
+            }
+            if (u.isEmpty())
+                x.remove("url");
+            else
+                x.put("url", u);
+        }
+    }
+    /** Card meta after "Watching every 1h": "  ·  last checked 5m ago" (or the last check's problem). */
+    static String watchMeta(JSONObject o) {
+        if (!AutomationRun.isWatch(o))
+            return "";
+        long last = Math.max(o.optLong("lastChecked", 0), o.optLong("lastRun", 0));
+        String s = "  \u00b7  last checked " + (last > 0 ? Artifacts.ago(last) : "never");
+        if (!o.optString("watchError", "").isEmpty() && o.optLong("lastChecked", 0) >= o.optLong("lastRun", 0))
+            s += " (couldn\u2019t load the page)";
+        return s;
     }
 }

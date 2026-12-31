@@ -705,6 +705,12 @@ public final class MainActivity extends Workspace {
     /** The queued run whose "finish your message first" tip was shown (shown once per run). */
     String autoWaitTipped = "";
     long autoBootAt;
+    /**
+     * AutomationRun.header for the automation prompt {@link #autoHeaderFor} that drainAutomationsNow is starting:
+     * send() puts it in front of that prompt for the engine only (the chat shows the plain prompt), then clears it.
+     */
+    String autoHeader = "", autoHeaderFor = "";
+    long autoHeaderAt;
     void drainAutomations() {
         MAIN_HANDLER.removeCallbacks(automationDrain);
         MAIN_HANDLER.post(automationDrain);
@@ -856,11 +862,14 @@ public final class MainActivity extends Workspace {
         if (head.optBoolean("late", false) && due > 0)
             note += " (late, was due " + new java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date(due)) + ")";
         long startedAt = System.currentTimeMillis();
+        autoHeader = AutomationRun.header(auto, auto.optLong("lastRun", 0)); // before this run stamps lastRun
+        autoHeaderFor = auto.optString("prompt", "").trim();
+        autoHeaderAt = startedAt;
         AutomationStore.mutate(this, id, x -> x.put("lastRun", startedAt));
         String chat = "new".equals(auto.optString("runsIn", "same")) ? "" : auto.optString("chat", "");
         boolean started;
         try {
-            started = runPrompt(auto.optString("project", ""), auto.optString("prompt", ""), id, chat, note);
+            started = runPrompt(auto.optString("project", ""), AutomationQueue.withContext(auto.optString("prompt", ""), head), id, chat, note);
         } catch (RuntimeException e) {
             started = false;
         }
@@ -6416,12 +6425,17 @@ public final class MainActivity extends Workspace {
                         break;
                     }
                 }
+            // watch: counts the run, stops it after maxRuns or a reply with [done] (marker stripped from card/notification)
+            boolean watchStopped = AutomationRun.finished(this, id, failed ? "" : summary);
+            summary = AutomationRun.stripDone(summary);
             // NO_REPLY = nothing new: recorded in the chat, card says so, no notification; [urgent]/[low] tags stripped
             AutomationNotify.Parsed parsed = AutomationNotify.parse(summary);
             boolean quiet = !failed && parsed.silent;
             String card = (failed ? summary : parsed.text).replaceAll("\\s+", " ").trim();
             if (quiet)
                 card = "Nothing new";
+            if (watchStopped)
+                card = card.isEmpty() ? "Stopped watching" : card + " \u00b7 stopped watching";
             if (card.length() > 120)
                 card = card.substring(0, 119).trim() + "\u2026";
             markAutomationResult(id, failed ? "failed" : quiet ? "quiet" : "ok", card);
@@ -6545,6 +6559,11 @@ public final class MainActivity extends Workspace {
             String t = transcript();
             if (!t.isEmpty())
                 prompt.append("Context from earlier in this conversation:\n").append(t).append("\n---\n\n");
+        }
+        if (!autoHeader.isEmpty() && text.equals(autoHeaderFor)) { // the automation run's prompt (engine only)
+            if (System.currentTimeMillis() - autoHeaderAt < 30 * 60_000L)
+                prompt.append(autoHeader);
+            autoHeader = autoHeaderFor = "";
         }
         prompt.append(body);
         for (String m : mentions)

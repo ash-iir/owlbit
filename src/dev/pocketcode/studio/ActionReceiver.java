@@ -17,6 +17,8 @@ public final class ActionReceiver extends BroadcastReceiver {
     static final String ACTION_REPLY = "app.owlbit.AUTOMATION_REPLY";
     static final String ACTION_SNOOZE = "app.owlbit.AUTOMATION_SNOOZE";
     static final String ACTION_MUTE = "app.owlbit.AUTOMATION_MUTE";
+    /** A button on a PhoneTools notification: sends its reply text into that conversation. */
+    static final String ACTION_PHONE_REPLY = "app.owlbit.PHONE_REPLY";
     static final long SNOOZE = 60L * 60 * 1000;
 
     @Override
@@ -46,6 +48,20 @@ public final class ActionReceiver extends BroadcastReceiver {
 
     private static void handle(Context c, Intent in, String reply) {
         String action = in.getAction();
+        if (ACTION_PHONE_REPLY.equals(action)) { // a button on a PhoneTools notification
+            String project = nz(in.getStringExtra(AutomationNotify.X_PROJECT));
+            String chat = nz(in.getStringExtra(AutomationNotify.X_CHAT));
+            String text = nz(in.getStringExtra(PhoneTools.X_TEXT));
+            int nid = in.getIntExtra(PhoneTools.X_ID, 0);
+            String title = nz(in.getStringExtra(AutomationNotify.X_TITLE));
+            if (chat.isEmpty() || text.isEmpty())
+                return;
+            int how = deliver(c, project, chat, text);
+            PhoneTools.replied(c, nid, title, "\u201c" + text + "\u201d",
+                    how == SAVED ? "Saved \u00b7 tap to send" : "Sent",
+                    how == SENT ? null : AutomationNotify.followUpIntent(c, project, chat));
+            return;
+        }
         String id = in.getStringExtra(AutomationNotify.X_AUTOMATION);
         if (id == null || id.isEmpty())
             return;
@@ -58,30 +74,13 @@ public final class ActionReceiver extends BroadcastReceiver {
                 AutomationNotify.update(c, id, project, chat, title, summary, "No reply typed", null);
                 return;
             }
-            FollowUps.add(c, project, chat, reply);
-            final MainActivity live = MainActivity.live;
-            if (live != null && MainActivity.visible) {
-                live.runOnUiThread(() -> live.runFollowUp(project, chat, reply));
+            int how = deliver(c, project, chat, reply);
+            if (how == SENT) {
                 AutomationNotify.update(c, id, project, chat, title, summary, "Reply sent", null);
                 return;
             }
-            // Android blocks activity starts from a notification's broadcast (trampoline) unless the app may draw
-            // over other apps; otherwise the tap on the updated notification opens the app and sends it.
-            boolean opened = false;
-            if (android.provider.Settings.canDrawOverlays(c)) {
-                try {
-                    c.startActivity(new Intent(c, MainActivity.class)
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                                    | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                            .putExtra("openProject", project)
-                                            .putExtra("openChat", chat)
-                                            .putExtra("followUps", true));
-                    opened = true;
-                } catch (Exception ignored) {
-                }
-            }
             AutomationNotify.update(c, id, project, chat, title, summary,
-                    opened ? "Reply sent" : "Reply saved \u00b7 tap to send", AutomationNotify.followUpIntent(c, project, chat));
+                    how == OPENED ? "Reply sent" : "Reply saved \u00b7 tap to send", AutomationNotify.followUpIntent(c, project, chat));
             return;
         }
         if (ACTION_SNOOZE.equals(action)) {
@@ -98,6 +97,37 @@ public final class ActionReceiver extends BroadcastReceiver {
                 AutomationReceiver.schedule(c, o); // paused: clears its stored next run
             AutomationNotify.update(c, id, project, chat, title, summary, "Paused", null);
         }
+    }
+
+    static final int SAVED = 0, OPENED = 1, SENT = 2;
+
+    /**
+     * Queues {@code text} as a follow-up prompt into {@code project}/{@code chat} (FollowUps) and sends it: at once
+     * when the app is on screen ({@link #SENT}), else by opening the app when it may draw over other apps
+     * ({@link #OPENED}); otherwise it waits for a tap on the notification ({@link #SAVED}).
+     */
+    static int deliver(Context c, String project, String chat, String text) {
+        FollowUps.add(c, project, chat, text);
+        final MainActivity live = MainActivity.live;
+        if (live != null && MainActivity.visible) {
+            live.runOnUiThread(() -> live.runFollowUp(project, chat, text));
+            return SENT;
+        }
+        // Android blocks activity starts from a notification's broadcast (trampoline) unless the app may draw
+        // over other apps; otherwise the tap on the updated notification opens the app and sends it.
+        if (android.provider.Settings.canDrawOverlays(c)) {
+            try {
+                c.startActivity(new Intent(c, MainActivity.class)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                                | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                        .putExtra("openProject", project)
+                                        .putExtra("openChat", chat)
+                                        .putExtra("followUps", true));
+                return OPENED;
+            } catch (Exception ignored) {
+            }
+        }
+        return SAVED;
     }
 
     private static String nz(String s) {

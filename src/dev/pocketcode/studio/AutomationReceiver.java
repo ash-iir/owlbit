@@ -50,6 +50,8 @@ public final class AutomationReceiver extends BroadcastReceiver {
         if (!o.optBoolean("enabled", true))
             return -1;
         String sch = o.optString("schedule", "manual");
+        if (AutomationRun.WATCH.equals(sch)) // every 15m..12h, aligned, from the last run/check (AutomationRun)
+            return AutomationRun.nextWatch(o, after);
         Calendar c = Calendar.getInstance();
         if ("hourly".equals(sch)) {
             c.setTimeInMillis(after);
@@ -183,7 +185,8 @@ public final class AutomationReceiver extends BroadcastReceiver {
                 continue;
             String id = o.optString("id");
             long due = o.optLong("nextDue", 0);
-            if (!id.isEmpty() && o.optBoolean("enabled", true) && due > 0 && due < now && now - due <= CATCH_UP_WINDOW
+            // a missed watch check isn't caught up: the next interval checks anyway
+            if (!id.isEmpty() && o.optBoolean("enabled", true) && !AutomationRun.isWatch(o) && due > 0 && due < now && now - due <= CATCH_UP_WINDOW
                     && due > o.optLong("lastRun", 0) && o.optLong("lastFireToken", 0) != due) {
                 putLongs(c, id, new String[] {"lastFireToken"}, new long[] {due});
                 try {
@@ -232,6 +235,19 @@ public final class AutomationReceiver extends BroadcastReceiver {
             return;
         }
         putLongs(c, id, new String[] {"lastFireToken"}, new long[] {due});
+        // watch with a url: check the page first; unchanged (or first check / fetch failed) = no run, no chat, no noise
+        if (AutomationRun.isWatch(o) && !AutomationRun.url(o).isEmpty()) {
+            boolean changed = AutomationRun.check(c, id, o);
+            JSONObject fresh = find(c, id);
+            if (fresh == null)
+                return;
+            o = fresh;
+            now = System.currentTimeMillis();
+            if (!changed || !o.optBoolean("enabled", true)) {
+                scheduleFrom(c, o, Math.max(due + 1000, now));
+                return;
+            }
+        }
         try {
             AutomationQueue.add(c, id, due, false);
         } catch (Exception ignored) {
