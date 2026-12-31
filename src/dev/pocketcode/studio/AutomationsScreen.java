@@ -24,8 +24,8 @@ final class AutomationsScreen {
     static final String[] SCHEDULES = {"manual", "hourly", "daily", "weekly"};
     static final String[] SCHEDULE_LABELS = {"Manual", "Hourly", "Daily", "Weekly"};
     static final String[] DAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    static final String[] RUNS = {"new", "same"};
-    static final String[] RUNS_LABELS = {"New conversation each run", "Same conversation each run"};
+    static final String[] RUNS = {"same", "new"};
+    static final String[] RUNS_LABELS = {"Its conversation (where it was made)", "New conversation each run"};
 
     AutomationsScreen(MainActivity a) {
         this.a = a;
@@ -99,7 +99,8 @@ final class AutomationsScreen {
             }
             save(arr);
         }
-        a.runPrompt(o.optString("project", "Playground"), o.optString("prompt"));
+        String chat = "new".equals(o.optString("runsIn", "same")) ? "" : o.optString("chat", "");
+        a.runPrompt(o.optString("project", ""), o.optString("prompt"), o.optString("id"), chat);
     }
 
     // ------------------------------------------------------------- list page
@@ -182,7 +183,7 @@ final class AutomationsScreen {
         head.addView(!enabled ? pill("Paused", Ui.YELLOW) : manual ? pill("Manual", Ui.NAV) : pill("Scheduled", Ui.BLUE));
         c.addView(head);
         a.gap(c, 6);
-        String meta = scheduleText(o) + "  ·  " + o.optString("project", "Playground");
+        String meta = scheduleText(o) + "  ·  " + projectLabel(o.optString("project", ""));
         long next = AutomationReceiver.next(o, System.currentTimeMillis());
         if (next > 0)
             meta += "\nNext run " + new SimpleDateFormat("EEE d MMM, HH:mm", Locale.getDefault()).format(new Date(next));
@@ -218,6 +219,16 @@ final class AutomationsScreen {
             refresh.run();
         }));
         a.gap(actions, 8);
+        String chatFile = o.optString("chat", "");
+        String chatProject = o.optString("project", "").isEmpty() ? MainActivity.SCRATCH : o.optString("project");
+        if (!chatFile.isEmpty() && new File(new File(new File(a.projects, chatProject), "chats"), chatFile).isFile()) {
+            actions.addView(a.chip("Open chat", () -> {
+                if (page != null)
+                    page.dialog.dismiss();
+                a.openConversation(chatProject, chatFile);
+            }));
+            a.gap(actions, 8);
+        }
         actions.addView(a.chip("Edit", () -> edit(o)));
         a.gap(actions, 8);
         actions.addView(a.chip("Delete", () -> a.confirm("Delete automation?", o.optString("name"), "Delete", () -> {
@@ -253,17 +264,20 @@ final class AutomationsScreen {
     }
 
     // ------------------------------------------------------------- editor
+    /** Project folders, standalone Conversations (SCRATCH) first. */
     private List<String> projectNames() {
         List<String> out = new ArrayList<>();
         File[] dirs = a.projects == null ? null : a.projects.listFiles();
         if (dirs != null)
             for (File d : dirs)
-                if (d.isDirectory() && !d.getName().startsWith("."))
+                if (d.isDirectory() && !d.getName().startsWith(".") && !d.getName().equals(MainActivity.SCRATCH))
                     out.add(d.getName());
         Collections.sort(out, String.CASE_INSENSITIVE_ORDER);
-        if (out.isEmpty())
-            out.add("Playground");
+        out.add(0, MainActivity.SCRATCH);
         return out;
+    }
+    static String projectLabel(String p) {
+        return p == null || p.isEmpty() || p.equals(MainActivity.SCRATCH) ? "Conversations" : p;
     }
     private static int index(String[] arr, String v) {
         for (int i = 0; i < arr.length; i++)
@@ -311,10 +325,18 @@ final class AutomationsScreen {
         LinearLayout card = a.card();
         List<String> names = projectNames();
         String[] projects = names.toArray(new String[0]);
-        final String[] project = {o.optString("project", a.project != null ? a.project.root.getName() : projects[0])};
+        String[] labels = new String[projects.length];
+        for (int i = 0; i < projects.length; i++)
+            labels[i] = projectLabel(projects[i]);
+        String startProject = o.optString("project", a.project != null ? a.project.root.getName() : projects[0]);
+        final String[] project = {startProject.isEmpty() ? MainActivity.SCRATCH : startProject};
         if (!names.contains(project[0]))
             project[0] = projects[0];
-        card.addView(a.settingRow("Project", "Where the agent works", a.dropdown(projects, names.indexOf(project[0]), i -> project[0] = projects[i])));
+        card.addView(a.settingRow("Project", "Where the agent works", a.dropdown(labels, names.indexOf(project[0]), i -> {
+            if (!project[0].equals(projects[i]))
+                o.remove("chat"); // another project: its runs start their own conversation there
+            project[0] = projects[i];
+        })));
         a.divider(card);
 
         final String[] schedule = {o.optString("schedule", "manual")};
@@ -359,7 +381,7 @@ final class AutomationsScreen {
         card.addView(timeLine, new LinearLayout.LayoutParams(Ui.F, Math.max(1, a.dp(.8f))));
         card.addView(timeRow);
         a.divider(card);
-        final String[] runs = {o.optString("runsIn", "new")};
+        final String[] runs = {o.optString("runsIn", "same")};
         card.addView(a.settingRow("Runs in", null, a.dropdown(RUNS_LABELS, index(RUNS, runs[0]), i -> runs[0] = RUNS[i])));
         vis.run();
         c.addView(card, a.lp(Ui.F, Ui.W));

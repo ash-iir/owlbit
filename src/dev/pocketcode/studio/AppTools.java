@@ -28,7 +28,7 @@ final class AppTools {
         try {
             a.put(tool("automation_create",
                     "Schedule a prompt to run by itself (e.g. 'every day at 08:00 read my email and summarize it'). "
-                            + "At that time the app opens and runs it as a new chat (fully by itself when 'Display over other apps' is allowed, otherwise via a notification the user taps). Use this "
+                            + "At that time the app opens and runs it in this same conversation, so its results arrive here (fully by itself when 'Display over other apps' is allowed, otherwise via a notification the user taps). Use this "
                             + "whenever the user asks for something daily/weekly/hourly; never promise recurring work "
                             + "without it. Returns the automation id.",
                     "\"name\":{\"type\":\"string\",\"description\":\"Short title\"},"
@@ -37,7 +37,7 @@ final class AppTools {
                             + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h, phone's local time (daily/weekly)\"},"
                             + "\"day\":{\"type\":\"string\",\"description\":\"Weekday for weekly, e.g. Monday\"},"
                             + "\"project\":{\"type\":\"string\",\"description\":\"Project to run in (default: current scratch)\"},"
-                            + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"true: every run continues one conversation\"}",
+                            + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"Default true: each run reports into this conversation (a new one named after the automation if it was deleted). false: a new conversation each run\"}",
                     "name", "prompt", "schedule"));
             a.put(tool("automation_list", "List the user's automations with id, schedule and next run.", ""));
             a.put(tool("automation_update", "Change an automation (any field of automation_create, or enabled).",
@@ -149,7 +149,19 @@ final class AppTools {
         if (!project.isEmpty() && !new File(projects(), project).isDirectory()) return WebAgent.error("No project named " + project);
         JSONObject o = new JSONObject().put("id", "a" + System.currentTimeMillis()).put("enabled", true).put("name", name)
                 .put("prompt", prompt).put("project", project).put("schedule", sch).put("time", time(a.optString("time")))
-                .put("day", day(a.optString("day"))).put("runsIn", a.optBoolean("sameChat") ? "same" : "new");
+                .put("day", day(a.optString("day"))).put("runsIn", a.has("sameChat") && !a.optBoolean("sameChat") ? "new" : "same");
+        // runs report back into the conversation the automation was made in
+        String[] here = ui(m -> {
+            String k = m.running && !m.runKey.isEmpty() ? m.runKey
+                    : m.project == null || m.chatName.isEmpty() ? "" : MainActivity.key(m.project.root.getName(), m.chatName);
+            int cut = k.lastIndexOf('/');
+            return cut <= 0 ? null : new String[] {k.substring(0, cut), k.substring(cut + 1)};
+        });
+        if (here != null) {
+            if (project.isEmpty()) o.put("project", here[0]);
+            if (o.optString("project").equals(here[0]) || (o.optString("project").isEmpty() && here[0].equals(MainActivity.SCRATCH)))
+                o.put("chat", here[1]);
+        }
         JSONArray arr = autos();
         arr.put(o);
         save(arr);

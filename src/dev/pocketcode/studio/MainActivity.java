@@ -519,8 +519,44 @@ public final class MainActivity extends Workspace {
     // ------------------------------------------------------------------ public API for other screens
     /** Start a new conversation in that project (created when missing; "" = standalone) and send the prompt. */
     void runPrompt(String projectName, String prompt) {
+        runPrompt(projectName, prompt, "", "");
+    }
+    /**
+     * An automation's run goes into its conversation (the one it was made in, or the one an earlier run made): the
+     * prompt arrives there after an "Automation · name" note. When that conversation is gone, a new one named after
+     * the automation is made and remembered, so later runs continue in it. {@code chat} = that conversation's file.
+     */
+    void runPrompt(String projectName, String prompt, String automation, String chat) {
         if (prompt == null || prompt.trim().isEmpty())
             return;
+        if (automation != null && !automation.isEmpty()) {
+            String name = projectName == null || projectName.trim().isEmpty() || !Project.valid(projectName.trim()) ? SCRATCH
+                                                                                                                 : projectName.trim();
+            if (!idle(() -> runPrompt(projectName, prompt, automation, chat)))
+                return;
+            JSONObject auto = AutomationReceiver.find(this, automation);
+            String autoName = auto == null ? "Automation" : auto.optString("name", "Automation");
+            boolean exists = chat != null && !chat.isEmpty()
+                    && new File(new File(new File(projects, name), "chats"), chat).isFile();
+            if (exists) {
+                openConversation(name, chat);
+            } else {
+                if (!openNew(name))
+                    return;
+                chatName = System.currentTimeMillis() + ".json";
+                chatTitle = autoName;
+            }
+            if (auto != null) // later runs continue here
+                try {
+                    auto.put("project", name).put("chat", chatName);
+                    new AutomationsScreen(this).upsert(auto);
+                } catch (JSONException ignored) {
+                }
+            record("note", "Automation \u00b7 " + autoName);
+            render();
+            submitText(prompt.trim());
+            return;
+        }
         String name = projectName == null || projectName.trim().isEmpty() ? SCRATCH : projectName.trim();
         if (busy) {
             pendingRun = new String[] {name, prompt};
@@ -1137,8 +1173,26 @@ public final class MainActivity extends Workspace {
         return out;
     }
 
+    /** Every conversation an automation's runs made (all projects), newest first: {project name, file}. */
+    List<String[]> automationRuns(String id) {
+        List<String[]> out = new ArrayList<>();
+        List<File> dirs = projectDirs();
+        dirs.add(new File(projects, SCRATCH));
+        List<File> files = new ArrayList<>();
+        for (File p : dirs) {
+            File[] all = new File(p, "chats").listFiles((d, n) -> n.endsWith(".json"));
+            if (all != null)
+                for (File f : all)
+                    if (id.equals(meta(f).automation))
+                        files.add(f);
+        }
+        Collections.sort(files, (a, b) -> Long.compare(meta(b).prompted, meta(a).prompted));
+        for (File f : files)
+            out.add(new String[] {f.getParentFile().getParentFile().getName(), f.getName()});
+        return out;
+    }
     static final class Meta {
-        String title = "Untitled", text = "";
+        String title = "Untitled", text = "", automation = "";
         long modified, prompted;
         boolean pinned;
     }
@@ -1153,6 +1207,7 @@ public final class MainActivity extends Workspace {
         try {
             JSONObject o = new JSONObject(Project.read(f));
             m.pinned = o.optBoolean("pinned");
+            m.automation = o.optString("automation", "");
             m.prompted = o.optLong("prompted", f.lastModified());
             JSONArray msgs = o.optJSONArray("messages");
             String first = "";
@@ -1481,6 +1536,8 @@ public final class MainActivity extends Workspace {
 
     // ------------------------------------------------------------------ conversation navigation
     String chatTitle = "";
+    /** Id of the automation whose run this conversation is ("" for a normal chat). */
+    String chatAutomation = "";
     /** Co mode stays on for a conversation once /co was used in it (composer chip turns it off). */
     boolean coSticky;
     /** A message sent while the engine was still starting; submitted once it is online. */
@@ -1528,7 +1585,7 @@ public final class MainActivity extends Workspace {
         messages = new JSONArray();
         ctxTokens = 0;
         editIdx = -1;
-        session = chatName = draft = attachment = chatTitle = "";
+        session = chatName = draft = attachment = chatTitle = chatAutomation = "";
         coSticky = false;
         chatPinned = false;
         mentions.clear();
@@ -4861,6 +4918,7 @@ public final class MainActivity extends Workspace {
             session = o.optString("session");
             ctxTokens = o.optLong("ctx", 0);
             chatTitle = o.optString("title", "");
+            chatAutomation = o.optString("automation", "");
             coSticky = o.optBoolean("co", false);
             chatPinned = o.optBoolean("pinned");
             policy.override = o.optString("preset", "");
@@ -4896,6 +4954,8 @@ public final class MainActivity extends Workspace {
                 o.put("title", chatTitle);
             if (coSticky)
                 o.put("co", true);
+            if (!chatAutomation.isEmpty())
+                o.put("automation", chatAutomation);
             o.put("pinned", chatPinned).put("prompted", p == 0 ? System.currentTimeMillis() : p)
                     .put("preset", policy.override).put("session", session).put("ctx", ctxTokens).put("messages", messages);
             Project.write(f, o.toString());
