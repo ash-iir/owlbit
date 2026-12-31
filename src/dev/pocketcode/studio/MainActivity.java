@@ -84,6 +84,7 @@ public final class MainActivity extends Workspace {
         Toolbox.watchOpens(this); // links the agent's tools open (OAuth sign-ins) go to the phone's browser
         Browser.shower = this::handoffPage; // the agent's browser hands a page to the user
         Limits.migrate();
+        Browser.prewarm(this);
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
         if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once

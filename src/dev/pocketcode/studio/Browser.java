@@ -8,20 +8,18 @@ import android.net.Uri;
 
 /**
  * The agent's browser: Lightpanda (headless, built for AI agents: pages as a semantic tree / markdown, numbered
- * interactive elements, click/fill by node id) shipped as lib/&lt;abi&gt;/liblightpanda.so and run natively as an MCP
- * server on 127.0.0.1. OpenCode reaches it as the remote MCP server "browser" (tools browser_goto, browser_tree…).
+ * interactive elements, click/fill by node id) shipped as lib/&lt;abi&gt;/liblightpanda.so. OpenCode reaches it as the
+ * remote MCP server "browser" (tools browser_goto, browser_tree…) through a small HTTP front in the app, which runs
+ * one Lightpanda process per MCP session over stdio and adds browser_handoff plus a cookie jar kept across runs.
  *
- * Android has no /etc/resolv.conf for a static musl binary, so all of its traffic goes through a tiny HTTP/CONNECT
- * proxy here in the app (Java resolves names with Android's DNS); TLS roots come from Android's CA store.
+ * Android has no /etc/resolv.conf for a static musl binary, so its traffic goes through a tiny HTTP/CONNECT proxy
+ * here in the app (Java resolves names with Android's DNS); TLS roots come from Android's CA store.
  */
 final class Browser {
     /** Tools offered to the model (keeps the tool list small; Lightpanda has ~40). */
     static final String TOOLS = "goto,markdown,tree,interactiveElements,findElement,click,fill,press,selectOption,"
             + "setChecked,scroll,hover,waitForSelector,waitForState,evaluate,extract,links,getUrl,detectForms,"
             + "acceptCookies,screenshot,consoleLogs";
-    private static Process proc;
-    private static int port;
-    private static ServerSocket proxy;
 
     static File bin(Context c) {
         return new File(c.getApplicationInfo().nativeLibraryDir, "liblightpanda.so");
@@ -32,78 +30,143 @@ final class Browser {
     static boolean enabled() {
         return !"disabled".equals(Prefs.str(Prefs.JS_POLICY, "review"));
     }
-    private static boolean alive() {
-        if (proc == null)
-            return false;
-        try {
-            proc.exitValue();
-            return false;
-        } catch (IllegalThreadStateException running) {
-            return true;
-        }
-    }
-    /** MCP endpoint of the running browser (started on first use), or null when it can't run on this phone. */
+    /**
+     * MCP endpoint of the browser front, or null when it can't run here. Lightpanda itself runs over stdio, one
+     * process per MCP session: Android's app sandbox (seccomp) kills a process that calls accept(), which its HTTP
+     * server does, so all sockets that accept connections live in Java.
+     */
     static synchronized String url(Context c) {
         if (!available(c) || !enabled())
             return null;
         try {
-            if (!alive() || !listening(port)) {
-                if (proc != null)
-                    proc.destroy();
-                startProxy();
-                port = freePort();
-                File home = new File(c.getFilesDir(), "browser");
-                Project.mkdir(home);
-                List<String> cmd = new ArrayList<>(Arrays.asList(bin(c).getPath(), "mcp", "--host", "127.0.0.1",
-                        "--port", String.valueOf(port), "--tools", TOOLS,
-                        "--http-proxy", "http://127.0.0.1:" + proxy.getLocalPort()));
-                for (String ca : new String[] {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"})
-                    if (new File(ca).isDirectory()) {
-                        cmd.add("--ca-path");
-                        cmd.add(ca);
-                        break;
-                    }
-                ProcessBuilder pb = new ProcessBuilder(cmd).directory(home).redirectErrorStream(true)
-                                            .redirectOutput(new File(home, "browser.log"));
-                Map<String, String> e = pb.environment();
-                e.put("HOME", home.getPath());
-                e.put("TMPDIR", c.getCacheDir().getPath());
-                e.put("LIGHTPANDA_DISABLE_TELEMETRY", "true");
-                e.put("LIGHTPANDA_DISABLE_CORE_DUMP", "1");
-                proc = pb.start();
-                for (int i = 0; i < 60 && alive() && !listening(port); i++)
-                    Thread.sleep(50);
-                if (!listening(port))
-                    return null;
-            }
+            startProxy();
             startFront(c);
-            return "http://127.0.0.1:" + front.getLocalPort() + "/mcp/" + TOKEN;
+            String u = "http://127.0.0.1:" + front.getLocalPort() + "/mcp/" + TOKEN;
+            try { // for on-device diagnosis (app-private)
+                Project.write(new File(new File(c.getFilesDir(), "browser"), "endpoint.txt"), u);
+            } catch (Exception ignored) {
+            }
+            return u;
         } catch (Exception e) {
             return null;
         }
     }
+    static void prewarm(Context c) {
+        Thread t = new Thread(() -> url(c), "owl-browser-warm");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** One Lightpanda process (one browsing session: page, cookies) talking JSON-RPC lines over stdio. */
+    static final class Session {
+        final String id;
+        Process p;
+        Writer in;
+        final Map<String, java.util.concurrent.CompletableFuture<String>> waiting = new java.util.concurrent.ConcurrentHashMap<>();
+        Session(String id) {
+            this.id = id;
+        }
+        boolean alive() {
+            if (p == null)
+                return false;
+            try {
+                p.exitValue();
+                return false;
+            } catch (IllegalThreadStateException running) {
+                return true;
+            }
+        }
+        synchronized void start() throws IOException {
+            if (alive())
+                return;
+            File home = new File(app.getFilesDir(), "browser");
+            Project.mkdir(home);
+            List<String> cmd = new ArrayList<>(Arrays.asList(bin(app).getPath(), "mcp", "--tools", TOOLS,
+                    "--http-proxy", "http://127.0.0.1:" + proxy.getLocalPort()));
+            for (String ca : new String[] {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"})
+                if (new File(ca).isDirectory()) {
+                    cmd.add("--ca-path");
+                    cmd.add(ca);
+                    break;
+                }
+            File log = new File(home, "browser.log");
+            ProcessBuilder pb = new ProcessBuilder(cmd).directory(home)
+                                        .redirectError(ProcessBuilder.Redirect.appendTo(log));
+            Map<String, String> e = pb.environment();
+            e.put("HOME", home.getPath());
+            e.put("TMPDIR", app.getCacheDir().getPath());
+            e.put("LIGHTPANDA_DISABLE_TELEMETRY", "true");
+            e.put("LIGHTPANDA_DISABLE_CORE_DUMP", "1");
+            final Process proc = pb.start();
+            p = proc;
+            in = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), "UTF-8"));
+            Thread r = new Thread(() -> {
+                try (BufferedReader out = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"))) {
+                    for (String line; (line = out.readLine()) != null;) {
+                        if (!line.startsWith("{"))
+                            continue;
+                        try {
+                            org.json.JSONObject m = new org.json.JSONObject(line);
+                            if (m.has("id") && (m.has("result") || m.has("error"))) {
+                                java.util.concurrent.CompletableFuture<String> f = waiting.remove(String.valueOf(m.opt("id")));
+                                if (f != null)
+                                    f.complete(line);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+                for (java.util.concurrent.CompletableFuture<String> f : waiting.values())
+                    f.complete(null);
+                waiting.clear();
+                try (FileWriter fw = new FileWriter(log, true)) {
+                    int code = proc.waitFor();
+                    fw.write("owlbit: browser session " + id + " ended, code " + code + " at " + new Date() + "\n");
+                } catch (Exception ignored) {
+                }
+            }, "owl-browser-out");
+            r.setDaemon(true);
+            r.start();
+        }
+        /** Sends one JSON-RPC message; returns the response line (null for a notification or when it died). */
+        String send(org.json.JSONObject msg, long timeoutMs) throws Exception {
+            start();
+            java.util.concurrent.CompletableFuture<String> f = null;
+            if (msg.has("id")) {
+                f = new java.util.concurrent.CompletableFuture<>();
+                waiting.put(String.valueOf(msg.opt("id")), f);
+            }
+            synchronized (this) {
+                in.write(msg.toString());
+                in.write("\n");
+                in.flush();
+            }
+            if (f == null)
+                return null;
+            try {
+                return f.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                waiting.remove(String.valueOf(msg.opt("id")));
+                return null;
+            }
+        }
+        void close() {
+            if (p != null)
+                p.destroy();
+        }
+    }
+    private static final Map<String, Session> sessions = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger sessionIds = new java.util.concurrent.atomic.AtomicInteger();
+
     static synchronized void stop() {
-        if (proc != null)
-            proc.destroy();
-        proc = null;
-    }
-    private static int freePort() throws IOException {
-        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            return s.getLocalPort();
-        }
-    }
-    private static boolean listening(int p) {
-        if (p <= 0)
-            return false;
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", p), 200);
-            return true;
-        } catch (IOException e) {
-            return false;
-        }
+        for (Session s : sessions.values())
+            s.close();
+        sessions.clear();
     }
 
     // ------------------------------------------------------------------ proxy
+    private static ServerSocket proxy;
     private static void startProxy() throws IOException {
         if (proxy != null && !proxy.isClosed())
             return;
@@ -220,6 +283,7 @@ final class Browser {
 
     private static void startFront(Context c) throws IOException {
         app = c.getApplicationContext();
+        Project.mkdir(new File(c.getFilesDir(), "browser"));
         jar = new File(new File(c.getFilesDir(), "browser"), "cookies.json");
         if (front != null && !front.isClosed())
             return;
@@ -279,8 +343,12 @@ final class Browser {
                     r.code = 404;
                 } else if ("POST".equals(p[0]))
                     r = post(new String(body, "UTF-8"), h.get("mcp-session-id"));
-                else if ("DELETE".equals(p[0]))
-                    r = forward("DELETE", null, h.get("mcp-session-id"));
+                else if ("DELETE".equals(p[0])) {
+                    Session gone = sessions.remove(String.valueOf(h.get("mcp-session-id")));
+                    if (gone != null)
+                        gone.close();
+                    r = new Reply();
+                }
                 else {
                     r = new Reply();
                     r.code = 405;
@@ -313,51 +381,21 @@ final class Browser {
         return b.length() == 0 ? null : b.toString();
     }
 
-    private static Reply forward(String method, String body, String session) {
-        Reply r = new Reply();
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/mcp").openConnection();
-            c.setRequestMethod(method);
-            c.setConnectTimeout(5000);
-            c.setReadTimeout(10 * 60_000);
-            c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Accept", "application/json, text/event-stream");
-            if (session != null)
-                c.setRequestProperty("Mcp-Session-Id", session);
-            if (body != null) {
-                c.setDoOutput(true);
-                try (OutputStream o = c.getOutputStream()) {
-                    o.write(body.getBytes("UTF-8"));
-                }
-            }
-            r.code = c.getResponseCode();
-            if (c.getContentType() != null)
-                r.type = c.getContentType();
-            r.session = c.getHeaderField("Mcp-Session-Id");
-            InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
-            if (in != null) {
-                ByteArrayOutputStream b = new ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
-                for (int n; (n = in.read(buf)) >= 0;) b.write(buf, 0, n);
-                r.body = b.toString("UTF-8");
-            }
-        } catch (Exception e) {
-            r.code = 502;
-            r.body = "";
-        } finally {
-            if (c != null)
-                c.disconnect();
-        }
-        return r;
+    private static Session session(String id) {
+        return id == null ? null : sessions.get(id);
     }
-    /** One tools/call on Lightpanda in this session; returns the result's text, or "" on failure. */
-    private static String call(String session, String tool, org.json.JSONObject args) {
+    /** One tools/call in this session; returns the result's text, or "" on failure. */
+    private static String call(String sid, String tool, org.json.JSONObject args) {
         try {
+            Session s = session(sid);
+            if (s == null)
+                return "";
             org.json.JSONObject req = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", "owl-" + System.nanoTime())
                     .put("method", "tools/call").put("params", new org.json.JSONObject().put("name", tool).put("arguments", args));
-            Reply r = forward("POST", req.toString(), session);
-            org.json.JSONObject res = new org.json.JSONObject(r.body).optJSONObject("result");
+            String line = s.send(req, 120_000);
+            if (line == null)
+                return "";
+            org.json.JSONObject res = new org.json.JSONObject(line).optJSONObject("result");
             if (res == null)
                 return "";
             org.json.JSONArray content = res.optJSONArray("content");
@@ -401,36 +439,70 @@ final class Browser {
             + "\"What the user should do there, one short sentence in the user's language.\"},\"url\":{\"type\":\"string\","
             + "\"description\":\"Page to open. Default: the current page.\"}},\"required\":[\"reason\"]}}";
 
-    private static Reply post(String body, String session) {
-        org.json.JSONObject msg = null;
+    private static Reply post(String body, String sid) {
+        Reply r = new Reply();
+        org.json.JSONObject msg;
         try {
             Object j = new org.json.JSONTokener(body).nextValue();
-            if (j instanceof org.json.JSONObject)
-                msg = (org.json.JSONObject) j;
-        } catch (Exception ignored) {
+            if (!(j instanceof org.json.JSONObject)) {
+                r.code = 400;
+                return r;
+            }
+            msg = (org.json.JSONObject) j;
+        } catch (Exception e) {
+            r.code = 400;
+            return r;
         }
-        String method = msg == null ? "" : msg.optString("method");
-        if ("tools/call".equals(method) && "handoff".equals(msg.optJSONObject("params").optString("name")))
-            return handoff(msg, session);
-        Reply r = forward("POST", body, session);
-        String sid = r.session != null ? r.session : session;
+        String method = msg.optString("method");
+        Session s = session(sid);
+        boolean fresh = false;
+        if (s == null || "initialize".equals(method)) {
+            if (s == null) {
+                s = new Session("o" + sessionIds.incrementAndGet() + "-" + Long.toHexString(System.nanoTime()));
+                sessions.put(s.id, s);
+                fresh = true;
+            }
+        }
+        r.session = s.id;
         try {
-            if ("initialize".equals(method) && sid != null)
-                restoreJar(sid);
-            else if ("tools/list".equals(method) && r.body.startsWith("{")) {
-                org.json.JSONObject o = new org.json.JSONObject(r.body);
+            if ("tools/call".equals(method) && msg.optJSONObject("params") != null
+                    && "handoff".equals(msg.optJSONObject("params").optString("name")))
+                return handoff(msg, s.id);
+            if (!s.alive() && !"initialize".equals(method)) {
+                // the process ended (app restart, crash): start again and replay the handshake
+                s.send(new org.json.JSONObject("{\"jsonrpc\":\"2.0\",\"id\":\"owl-init\",\"method\":\"initialize\",\"params\":"
+                        + "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"owlbit\",\"version\":\"1\"}}}"), 30_000);
+                s.send(new org.json.JSONObject("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), 0);
+                fresh = true;
+            }
+            String line = s.send(msg, 10 * 60_000);
+            if (!msg.has("id")) {
+                r.code = 202;
+                return r;
+            }
+            if (line == null) {
+                r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("error",
+                        new org.json.JSONObject().put("code", -32603).put("message", "The browser stopped. Try again.")).toString();
+                return r;
+            }
+            r.body = line;
+            if ("initialize".equals(method) || fresh)
+                restoreJar(s.id);
+            if ("tools/list".equals(method)) {
+                org.json.JSONObject o = new org.json.JSONObject(line);
                 org.json.JSONObject res = o.optJSONObject("result");
                 if (res != null && res.optJSONArray("tools") != null) {
                     res.getJSONArray("tools").put(new org.json.JSONObject(HANDOFF));
                     r.body = o.toString();
                 }
-            } else if ("tools/call".equals(method) && sid != null) {
-                final String fs = sid;
+            } else if ("tools/call".equals(method)) {
+                final String fs = s.id;
                 Thread t = new Thread(() -> saveJar(fs), "owl-bjar");
                 t.setDaemon(true);
                 t.start();
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            r.code = 500;
         }
         return r;
     }
