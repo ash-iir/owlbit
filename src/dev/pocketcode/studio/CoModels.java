@@ -178,6 +178,10 @@ final class CoModels {
         String lv = selected ? selLevel : a.prefs.getString("effort/" + m.full, a.defaultEffort(m));
         if (!levels.contains(lv))
             lv = a.defaultEffort(m);
+        if (Privacy.trains(m)) { // OpenCode says this model's data may be used for training
+            r.addView(a.label("Trains on data", a.ts(11.5f), Ui.YELLOW));
+            a.gap(r, 8);
+        }
         if (m.free()) {
             r.addView(a.label("Free", a.ts(11.5f), Ui.DIM));
             a.gap(r, 10);

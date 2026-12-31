@@ -518,7 +518,8 @@ final class AppTools {
                     b.append("\u2026 more; filter with query\n");
                     break;
                 }
-                b.append(x.full).append("  ").append(x.name).append("  ").append(x.badge()).append('\n');
+                b.append(x.full).append("  ").append(x.name).append("  ").append(x.badge())
+                        .append(Privacy.trains(x) ? "  (" + Privacy.label().toLowerCase(Locale.ROOT) + ")" : "").append('\n');
             }
             return n == 0 ? b + "(no match)" : b.toString().trim();
         });

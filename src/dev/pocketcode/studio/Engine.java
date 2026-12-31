@@ -443,6 +443,7 @@ final class Engine {
         next.finish(models);
         catalog = next;
         modelFile = file;
+        Privacy.init(app);
         try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(app.getFilesDir(), "models.list")), "UTF-8")) {
             for (String m : models) w.write(m + "\n");
         } catch (Exception ignored) {
@@ -488,6 +489,7 @@ final class Engine {
             next.finish(models);
             if (catalog.all.isEmpty())
                 catalog = next;
+            Privacy.init(app);
         } catch (Exception ignored) {
         }
     }
