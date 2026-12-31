@@ -6443,7 +6443,9 @@ public final class MainActivity extends Workspace {
                 return true;
             JSONObject auto = AutomationReceiver.find(this, id);
             String name = auto == null ? "Automation" : auto.optString("name", "Automation");
-            if (resumed && same && tab == AGENT) // the result is on screen already
+            // the result is on screen already; not when the notification shade or another window covers it
+            // (a notification Reply opens the app behind the shade: its answer still gets a notification)
+            if (resumed && same && tab == AGENT && hasWindowFocus())
                 return true;
             AutomationNotify.post(this, id, proj, chat, name, summary, failed);
             return true;

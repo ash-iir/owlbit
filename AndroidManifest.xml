@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.owlbit" android:versionCode="101" android:versionName="0.9.76">
+    package="app.owlbit" android:versionCode="102" android:versionName="0.9.77">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -17,6 +17,8 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- notification triggers: Android hides notifications of apps a listener cannot "see" (package visibility) -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- package visibility (API 30+) for the phone tools (PhoneTools): launcher apps, links, drafts, maps, clock, calendar, TTS -->
     <!-- launchable apps for the notification trigger's app picker and notification app labels -->
     <queries>

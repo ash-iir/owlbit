@@ -70,7 +70,7 @@ final class AutomationRun {
             b.append("\nWhen there is nothing left to watch (it happened or is over), include ").append(DONE)
                     .append(" in your reply to stop this watch.");
             if (max > 0)
-                b.append(" Run ").append(auto.optInt("runCount", 0) + 1).append(" of at most ").append(max).append('.');
+                b.append(" Run ").append(runs(auto) + 1).append(" of at most ").append(max).append('.');
         }
         return b.append("\n\n").toString();
     }
@@ -238,9 +238,13 @@ final class AutomationRun {
     }
     /**
      * An AI run of automation {@code id} ended with final text {@code reply} (raw). For a watch: clears the
-     * "watchPending" this run used, counts the run and disables the watch (alarm cancelled, count reset) after
+     * "watchPending" this run used, counts the run and disables the watch (alarm cancelled; the count stays for the card and restarts when it runs again) after
      * maxRuns or when the reply contains [done]. Returns true when it stopped the watch.
      */
+    /** Runs counted so far; a watch that stopped (stoppedReason) starts again from 0 once it is turned back on. */
+    static int runs(JSONObject o) {
+        return o.has("stoppedReason") ? 0 : o.optInt("runCount", 0);
+    }
     static boolean finished(Context c, String id, String reply) {
         JSONObject o = id == null ? null : AutomationStore.find(c, id);
         if (o == null || !isWatch(o))
@@ -251,11 +255,11 @@ final class AutomationRun {
             JSONObject p = x.optJSONObject("watchPending");
             if (p != null && p.optLong("at", 0) <= x.optLong("lastRun", 0)) // a newer check's change waits for the next run
                 x.remove("watchPending");
-            int count = x.optInt("runCount", 0) + 1;
+            int count = runs(x) + 1;
             int max = x.optInt("maxRuns", 0);
             if (done || (max > 0 && count >= max)) {
                 stop[0] = true;
-                x.put("enabled", false).put("runCount", 0).put("stoppedReason", done ? "done" : "maxRuns");
+                x.put("enabled", false).put("runCount", count).put("stoppedReason", done ? "done" : "maxRuns");
                 x.remove("nextDue");
             } else {
                 x.put("runCount", count);
