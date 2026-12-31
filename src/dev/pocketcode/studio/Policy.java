@@ -249,7 +249,7 @@ final class Policy {
         s.append(Toolbox.instructions(a));
         s.append(FINISH);
         if (Browser.enabled() && Browser.available(a))
-            s.append(Browser.INSTRUCTIONS);
+            s.append(Browser.instructions(a));
         VoiceCall call = VoiceCall.active;
         if (call != null && !call.dictate)
             s.append("\n# Voice call\n\nThe user is talking to you in a live voice call right now. Their messages are "

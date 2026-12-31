@@ -287,6 +287,11 @@ final class Browser {
         app = c.getApplicationContext();
         Project.mkdir(new File(c.getFilesDir(), "browser"));
         jar = new File(new File(c.getFilesDir(), "browser"), "cookies.json");
+        try {
+            if (jar.isFile() && !cookiesTxt().isFile())
+                writeTxt(new org.json.JSONArray(Project.read(jar)));
+        } catch (Exception ignored) {
+        }
         if (front != null && !front.isClosed())
             return;
         front = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
@@ -416,8 +421,30 @@ final class Browser {
         try {
             String all = call(session, "getCookies", new org.json.JSONObject().put("all", true));
             org.json.JSONArray a = new org.json.JSONArray(all.trim());
-            if (a.length() > 0)
+            if (a.length() > 0) {
                 Project.write(jar, a.toString());
+                writeTxt(a);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+    /** The same cookies for curl/wget (Netscape format), so simple requests need no browser. */
+    private static void writeTxt(org.json.JSONArray a) {
+        try {
+            StringBuilder t = new StringBuilder("# Netscape HTTP Cookie File\n");
+            for (int i = 0; i < a.length(); i++) {
+                org.json.JSONObject k = a.getJSONObject(i);
+                String d = k.optString("domain");
+                if (d.isEmpty())
+                    continue;
+                long exp = (long) k.optDouble("expires", 0);
+                t.append(k.optBoolean("httpOnly") ? "#HttpOnly_" : "").append(d).append('\t')
+                        .append(d.startsWith(".") ? "TRUE" : "FALSE").append('\t').append(k.optString("path", "/"))
+                        .append('\t').append(k.optBoolean("secure") ? "TRUE" : "FALSE").append('\t')
+                        .append(exp > 0 ? exp : 0).append('\t').append(k.optString("name")).append('\t')
+                        .append(k.optString("value")).append('\n');
+            }
+            Project.write(cookiesTxt(), t.toString());
         } catch (Exception ignored) {
         }
     }
@@ -439,7 +466,9 @@ final class Browser {
             + "finished, so continue right away with the same login. Logins also stay for later runs.\","
             + "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\",\"description\":"
             + "\"What the user should do there, one short sentence in the user's language.\"},\"url\":{\"type\":\"string\","
-            + "\"description\":\"Page to open. Default: the current page.\"}},\"required\":[\"reason\"]}}";
+            + "\"description\":\"Page to open. Default: the current page.\"},\"force\":{\"type\":\"boolean\",\"description\":"
+            + "\"Open even though a saved login for this site exists (only when the user asked to see the page, or the "
+            + "saved login failed).\"}},\"required\":[\"reason\"]}}";
 
     private static Reply post(String body, String sid) {
         Reply r = new Reply();
@@ -546,6 +575,38 @@ final class Browser {
         }
     }
 
+    private static Reply result(org.json.JSONObject msg, String text, boolean error) {
+        Reply r = new Reply();
+        try {
+            org.json.JSONObject res = new org.json.JSONObject().put("content", new org.json.JSONArray().put(
+                    new org.json.JSONObject().put("type", "text").put("text", text))).put("isError", error);
+            r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("result", res).toString();
+        } catch (Exception ignored) {
+        }
+        return r;
+    }
+    static File cookiesTxt() {
+        return new File(new File(app.getFilesDir(), "browser"), "cookies.txt");
+    }
+    /** True when the saved jar holds more than a couple of cookies for this site (a login, not just a visit). */
+    private static boolean hasSession(String site) {
+        try {
+            if (jar == null || !jar.isFile())
+                return false;
+            org.json.JSONArray a = new org.json.JSONArray(Project.read(jar));
+            int n = 0;
+            for (int i = 0; i < a.length(); i++) {
+                String d = a.getJSONObject(i).optString("domain").replaceFirst("^\\.", "");
+                String nm = a.getJSONObject(i).optString("name");
+                if ((d.equals(site) || d.endsWith("." + site))
+                        && (nm.contains("SID") || nm.toLowerCase(Locale.ROOT).contains("session") || nm.toLowerCase(Locale.ROOT).contains("auth")))
+                    n++;
+            }
+            return n > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
     private static Reply handoff(org.json.JSONObject msg, String session) {
         Reply r = new Reply();
         r.session = session;
@@ -562,6 +623,13 @@ final class Browser {
                 if (m.find())
                     url = m.group();
             }
+            boolean force = args.optBoolean("force");
+            String h0 = url.isEmpty() ? null : Uri.parse(url).getHost();
+            if (!force && h0 != null && hasSession(site(h0)))
+                return result(msg, "Not opened: you already have a saved login for " + site(h0) + " in your browser "
+                        + "(cookies also in " + cookiesTxt().getPath() + " for curl -b). Use it first: browser_* tools, or "
+                        + "plain HTTP requests with those cookies. Call handoff again with "
+                        + "force:true only if the user asked to see the page or the saved login really doesn't work.", false);
             Shower sh = shower;
             if (sh == null && !url.isEmpty()) { // app closed: ask the user to open it, then go on by itself
                 notifyOpen(reason);
@@ -583,10 +651,18 @@ final class Browser {
                     for (int i = 0; i < all.length(); i++) {
                         org.json.JSONObject k = all.getJSONObject(i);
                         String d = k.optString("domain").replaceFirst("^\\.", "");
-                        if (d.isEmpty())
+                        String name = k.optString("name");
+                        if (d.isEmpty() || name.isEmpty())
                             continue;
-                        StringBuilder v = new StringBuilder(k.optString("name")).append('=').append(k.optString("value"))
-                                .append("; Domain=").append(k.optString("domain")).append("; Path=").append(k.optString("path", "/"));
+                        // the user's own browser wins: never add a second cookie of a name it already has there
+                        // (two SID cookies on different domains make Google show its "cookie problem" page)
+                        String have = cm.getCookie("https://" + d + "/");
+                        if (have != null && (";" + have.replace(" ", "")).contains(";" + name + "="))
+                            continue;
+                        StringBuilder v = new StringBuilder(name).append('=').append(k.optString("value"));
+                        if (!name.startsWith("__Host-") && k.optString("domain").startsWith("."))
+                            v.append("; Domain=").append(k.optString("domain"));
+                        v.append("; Path=").append(k.optString("path", "/"));
                         if (k.optBoolean("secure"))
                             v.append("; Secure");
                         if (k.optBoolean("httpOnly"))
@@ -670,17 +746,25 @@ final class Browser {
         return r;
     }
 
+    static String instructions(Context c) {
+        return INSTRUCTIONS.replace("{COOKIES}", new File(new File(c.getFilesDir(), "browser"), "cookies.txt").getPath());
+    }
     static final String INSTRUCTIONS = "\n# Browser\n\n"
             + "You have a fast built-in headless browser as the `browser_*` tools. Use it for anything on a website that "
-            + "needs JavaScript or interaction (search boxes, forms, sign-ups, logins, dashboards, multi-step pages); "
-            + "plain reading of a known URL can still use webfetch. It works on text: `browser_markdown` / "
-            + "`browser_tree` (pass `url` to open and read in one call), `browser_interactiveElements` lists clickable "
-            + "and fillable elements with node ids, then `browser_click` / `browser_fill` / `browser_press` / "
-            + "`browser_selectOption` act on them. After an action, read again only what you need. Cookies and logins "
-            + "are kept between runs.\n"
-            + "When a human is needed on a page (logging in to a site such as Google, a captcha, 2FA, a payment or "
-            + "approval), call `browser_handoff` with the page `url` and a short `reason` in the user's language. The "
-            + "page opens for the user inside this app and the tool returns only when they tap Done, with their login "
-            + "copied into your browser. Then check the result yourself and continue right away. Don't open such pages "
+            + "needs JavaScript or interaction (search boxes, forms, sign-ups, dashboards, multi-step pages); plain "
+            + "reading of a known URL can still use webfetch. It works on text: `browser_markdown` / `browser_tree` "
+            + "(pass `url` to open and read in one call), `browser_interactiveElements` lists clickable and fillable "
+            + "elements with node ids, then `browser_click` / `browser_fill` / `browser_press` / `browser_selectOption` "
+            + "act on them. After an action, read again only what you need.\n"
+            + "Logins the user made are kept between runs, in the browser and as a Netscape cookie file at "
+            + "{COOKIES} for `curl -b`. Prefer the "
+            + "lightest way that works: an API or plain HTTP request with those cookies, then browser_* tools. Some "
+            + "sites (Google) bind a login to the browser it was made in; if requests are refused, use browser_* "
+            + "tools. Don't show pages to "
+            + "the user when a saved login already works.\n"
+            + "Only when a human is really needed (no saved login yet or it expired, a captcha, 2FA, a payment or an "
+            + "approval, or the user asked to see the page) call `browser_handoff` with the page `url` and a short "
+            + "`reason` in the user's language. The page opens inside this app and the tool returns when they tap "
+            + "Done, with their login copied into your browser; check the result and continue. Don't open such pages "
             + "with xdg-open, don't ask the user to type \"done\", and never ask for passwords in chat.\n";
 }

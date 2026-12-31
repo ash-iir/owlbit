@@ -86,6 +86,14 @@ public final class MainActivity extends Workspace {
         Browser.showerOwner = this;
         Limits.migrate();
         Browser.prewarm(this);
+        android.content.SharedPreferences fixes = getSharedPreferences("studio", MODE_PRIVATE);
+        if (!fixes.getBoolean("web.cookieFix1", false)) { // 0.9.52 copied duplicate cookies into the page view
+            try {
+                android.webkit.CookieManager.getInstance().removeAllCookies(null);
+            } catch (Throwable ignored) {
+            }
+            fixes.edit().putBoolean("web.cookieFix1", true).apply();
+        }
         if ("turbo".equals(prefs.getString(Prefs.PRESET, "")))
             prefs.edit().putString(Prefs.PRESET, "yolo").apply();
         if (!prefs.getBoolean("ag.queue.v18", false)) // steering became the default in 0.8.2; move old installs over once
