@@ -1011,6 +1011,14 @@ public final class MainActivity extends Workspace {
             if (kind.equals("co")) {
                 File dir = new File(chats(), r.optString("dir"));
                 CoMode co = CoMode.restore(this, dir, project.stage, key(proj, chat), proj, chat);
+                String asked = r.optString("prompt");
+                // A later task that was cut off before its board saved it: start that task on the same board again.
+                if (co != null && !co.savedOutcome.isEmpty() && !co.savedOutcome.equals("interrupted") && !asked.isEmpty()
+                        && !asked.equals(co.task)) {
+                    CoMode next = CoMode.continueOn(this, dir, project.stage, asked, key(proj, chat), proj, chat);
+                    if (next != null)
+                        co = next;
+                }
                 if (co == null)
                     co = new CoMode(this, dir, project.stage, r.optString("prompt"), key(proj, chat), proj, chat);
                 coSticky = true;
@@ -2735,7 +2743,8 @@ public final class MainActivity extends Workspace {
                     if ("worker".equals(ms.getJSONObject(i).optString("role")))
                         n++;
                 sub = (out.equals("verified") ? "Verified" : out.equals("answered") ? "Answered" : out.equals("stopped")
-                        ? "Stopped" : out.equals("interrupted") ? "Interrupted" : "Finished") + " · " + n
+                        ? "Stopped" : out.equals("interrupted") ? "Interrupted" : "Finished")
+                        + (st.optInt("taskNo", 1) > 1 ? " · " + st.optInt("taskNo", 1) + " tasks" : "") + " · " + n
                         + (n == 1 ? " co-worker" : " co-workers") + " · " + st.optInt("postCount") + " posts";
             } catch (Exception ignored) {
             }
@@ -2866,9 +2875,22 @@ public final class MainActivity extends Workspace {
             composer.setText("");
         draft = "";
         String base = chatName.endsWith(".json") ? chatName.substring(0, chatName.length() - 5) : chatName;
-        File dir = new File(chats(), base + "-" + System.currentTimeMillis() + ".co");
+        // One board per conversation: a later /co continues on the newest board of this chat as a new task.
+        String board = coBoardOf(messages);
+        CoMode cont = board == null ? null : CoMode.continueOn(this, new File(chats(), board), project.stage, goal,
+                key(project.root.getName(), chatName), project.root.getName(), chatName);
+        if (cont == null)
+            board = null; // a board that can't be read again: start a new one
+        File dir = board != null ? new File(chats(), board)
+                                 : new File(chats(), base + "-" + System.currentTimeMillis() + ".co");
         coSticky = true;
         record("user", text);
+        if (board != null) // its one card moves to the bottom of the conversation
+            for (int i = messages.length() - 1; i >= 0; i--) {
+                JSONObject m = messages.optJSONObject(i);
+                if (m != null && "co".equals(m.optString("role")) && board.equals(m.optString("text")))
+                    messages.remove(i);
+            }
         record("co", dir.getName());
         prompted = System.currentTimeMillis();
         saveChat();
@@ -2878,7 +2900,8 @@ public final class MainActivity extends Workspace {
         // Follow-ups in a sticky Co mode conversation: give the team the recent conversation as context.
         String task = goal;
         StringBuilder earlier = new StringBuilder();
-        for (int i = Math.max(0, messages.length() - 9); i < messages.length() - 2; i++) {
+        // A continued board keeps its history in its members' sessions; a new board gets the recent conversation.
+        for (int i = Math.max(0, messages.length() - 9); board == null && i < messages.length() - 2; i++) {
             JSONObject x = messages.optJSONObject(i);
             if (x == null)
                 continue;
@@ -2890,9 +2913,24 @@ public final class MainActivity extends Workspace {
         if (earlier.length() > 0)
             task = "Earlier in this conversation (context only):\n\n" + CoMode.clip(earlier.toString().trim(), 6000)
                     + "\n\nNew request from the user:\n" + goal;
-        CoMode co = new CoMode(this, dir, project.stage, task, runKey, runProject, runChat);
+        CoMode co = cont != null ? cont : new CoMode(this, dir, project.stage, task, runKey, runProject, runChat);
         markRun("co", runProject, runChat, dir.getName(), task, false, "");
         runCo(co, runProject, runChat, false);
+    }
+    /**
+     * The board a new /co in this conversation continues on: the newest Co card whose board folder has a saved state,
+     * or null for a new board.
+     */
+    String coBoardOf(JSONArray msgs) {
+        for (int i = msgs.length() - 1; i >= 0; i--) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null || !"co".equals(m.optString("role")))
+                continue;
+            String name = m.optString("text");
+            if (!name.isEmpty() && !name.contains("/") && new File(new File(chats(), name), "state.json").isFile())
+                return name;
+        }
+        return null;
     }
     /** Runs (or, after an app restart, resumes) a Co mode run on a worker thread and finishes it in the chat. */
     void runCo(CoMode co, String runProject, String runChat, boolean resume) {
@@ -2921,6 +2959,8 @@ public final class MainActivity extends Workspace {
                 staged = true;
                 if (resume)
                     co.resumeBlocking();
+                else if (co.tasks.size() > 1)
+                    co.continueBlocking();
                 else
                     co.runBlocking();
             } catch (Exception e) {

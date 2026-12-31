@@ -67,6 +67,13 @@ overflow-x:auto;color:#c3c7d0;margin:6px 0;white-space:pre}
 .md .li::before{content:"";position:absolute;left:3px;top:.62em;width:4px;height:4px;border-radius:2px;background:var(--dim)}
 .mention{color:var(--blue)}
 .empty{color:var(--muted);font-size:13.5px;text-align:center;padding:48px 20px;line-height:1.6}
+.task{padding:14px 0 6px;animation:in .35s var(--ease) both}
+.task .tl{display:flex;align-items:center;gap:10px;font-size:10.5px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+.task .tl::before,.task .tl::after{content:"";flex:1;height:1px;background:var(--sline)}
+.task .tl span{flex:none;font-variant-numeric:tabular-nums}
+.task .tq{font-size:13px;line-height:1.45;color:var(--nav);text-align:center;margin:7px 16px 0;word-wrap:break-word;user-select:text;
+display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.task .tq.open{display:block}
 .verdict{display:inline-block;font-size:11px;padding:1px 7px;border-radius:9px;margin-left:4px}
 /* members */
 #members{padding:2px 14px 16px}
@@ -255,8 +262,8 @@ Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (el) { 
 /* ---------------- header */
 function header() {
   $("title").textContent = "Co mode · " + (S.title || "");
-  var sub = S.live ? S.phase + (S.round > 0 ? " · round " + S.round + "/" + S.maxRounds : "")
-                   : ({verified: "Verified by @verifier", answered: "Answered directly", stopped: "Stopped", unverified: "Finished without approval", interrupted: "Interrupted"}[S.outcome] || "Finished");
+  var sub = (S.taskNo > 1 ? "Task " + S.taskNo + " · " : "") + (S.live ? S.phase + (S.round > 0 ? " · round " + S.round + "/" + S.maxRounds : "")
+                   : ({verified: "Verified by @verifier", answered: "Answered directly", stopped: "Stopped", unverified: "Finished without approval", interrupted: "Interrupted"}[S.outcome] || "Finished"));
   $("sub").textContent = sub;
   var d = $("ldot");
   d.style.background = S.live ? "#81c995" : (S.outcome === "stopped" || S.outcome === "interrupted" ? "#6b6c72" : "#81c995");
@@ -283,10 +290,20 @@ function tick() {
 function byName(n) { for (var i = 0; i < S.members.length; i++) if (S.members[i].name === n) return S.members[i]; return null; }
 
 /* ---------------- board */
+// A board can hold several tasks of one conversation: each task opens with a section marker.
+function request(t) { var s = String(t || ""), m = "\n\nNew request from the user:\n", k = s.lastIndexOf(m); return (k >= 0 ? s.slice(k + m.length) : s).trim(); }
+function section(n, text, p) {
+  var d = document.createElement("div"); d.className = "task";
+  d.innerHTML = '<div class="tl"><span>Task ' + n + (p ? " · #" + p.n + " · " + hm(p.t) : "") + '</span></div><div class="tq">' + esc(request(text)) + "</div>";
+  var q = d.querySelector(".tq"); q.onclick = function () { q.classList.toggle("open"); };
+  return d;
+}
 function renderPosts(list) {
-  var b = $("board"), near = b.scrollHeight - b.scrollTop - b.clientHeight < 120;
+  var b = $("board"), near = b.scrollHeight - b.scrollTop - b.clientHeight < 120, T = S.tasks || [];
   if (list.length && b.querySelector(".empty")) b.innerHTML = "";
   list.forEach(function (p) {
+    if (T.length > 1 && !p.task && p.n === (T[0].startedPost || 1)) b.appendChild(section(1, T[0].task, p));
+    if (p.task) { b.appendChild(section(p.task, String(p.text).replace(/^New task #\d+:\s*/, ""), p)); burst(p); return; }
     var d = document.createElement("div"); d.className = "post";
     var to = (p.to || []).map(function (t) { return "@" + t; }).join(" ");
     var verdict = "";

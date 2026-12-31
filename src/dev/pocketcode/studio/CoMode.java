@@ -64,8 +64,10 @@ final class CoMode implements CoView.Source {
             + "you split the task between co-workers, judge what comes back, and keep the user informed. The user "
             + "explicitly asked for a team (/co), so a team ALWAYS runs: never answer the task yourself, however simple "
             + "it looks, and never guess.\n\n"
-            + "Task from the user:\n{TASK}\n\n"
-            + "Decompose the task into {MIN} to {MAX} parallel tracks, one co-worker each, scaled to the task: count only the "
+            + "Task from the user:\n{TASK}\n\n" + "{RULES}";
+
+    /** The planning rules and reply format shared by the first plan and every later task on the same board. */
+    static final String PLAN_RULES = "Decompose the task into {MIN} to {MAX} parallel tracks, one co-worker each, scaled to the task: count only the "
             + "pieces that can truly proceed at the same time without touching the same files. A question or small task "
             + "gets ONE track; bigger work gets one track per independent component, file group or investigation area. "
             + "A lean team is faster: never add a track that only repeats or double-checks another track, because the "
@@ -80,6 +82,19 @@ final class CoMode implements CoView.Source {
             + "{\"title\":\"2-5 word title\",\"message\":\"2-4 sentences to the user explaining your plan and who does "
             + "what\",\"workers\":[{\"name\":\"env-probe\",\"owns\":\"…\",\"avoid\":\"…\",\"done\":\"…\","
             + "\"evidence\":\"…\"}],\"verifier\":\"how to verify the evidence\"}";
+
+    /** A new request in a conversation whose board already exists: the same team continues on the same board. */
+    static final String CONTINUE_PROMPT = "You are the coordinator of Co mode \"{TITLE}\". You do not do the technical "
+            + "work yourself: you split the task between co-workers, judge what comes back, and keep the user informed. "
+            + "This board already worked on earlier tasks; their history and the co-workers' reports are above in this "
+            + "conversation and in the board file `{BOARD}`.\n\nEarlier tasks on this board:\n{TASKS}\n"
+            + "{RECAP}The user now asks for task #{NO} on the same board. The user explicitly asked for a team (/co), so a "
+            + "team ALWAYS runs: never answer the task yourself, however simple it looks, and never guess.\n\n"
+            + "New task from the user:\n{TASK}\n\nExisting co-workers (each keeps its own context and earlier work):\n"
+            + "{MEMBERS}\nReassign an existing co-worker by its exact name when its earlier work or context helps; it gets "
+            + "your new brief. Add a co-worker (a new kebab-case name) only for a piece nobody has context for. "
+            + "Co-workers you do not name stay idle for this task. The @verifier and @monitor stay as they are.\n\n"
+            + "{RULES}";
 
     static final String REVIEW_PROMPT = "You are the coordinator of Co mode \"{TITLE}\" (round {ROUND} of {MAX}).\n\n"
             + "Task from the user:\n{TASK}\n\nNew posts on the board since your last look:\n\n{POSTS}\n"
@@ -115,15 +130,22 @@ final class CoMode implements CoView.Source {
         final String k, x;
         final long t;
         Entry(String k, String x) {
+            this(k, x, System.currentTimeMillis());
+        }
+        Entry(String k, String x, long t) {
             this.k = k;
             this.x = x;
-            t = System.currentTimeMillis();
+            this.t = t;
         }
     }
     static final class Member {
         final String name, role; // role: coordinator | worker | verifier | monitor
         String brief = "", status = "idle", session = "", activity = "", error = "", model = "";
         int lastPost = 0, readUpTo = 0, turns = 0, steps = 0;
+        /** Turns in the current task (the per-member limit); {@link #turns} counts the whole board. */
+        int taskTurns = 0;
+        /** A co-worker from an earlier task that the current task did not assign: it stays idle and is not verified. */
+        boolean offTask;
         long tokens = 0, busyMs = 0, turnStart = 0;
         boolean queued, started, userPaused, stopped;
         /** Board posts delivered into this member's running turn (steering): they do not wake it again. */
@@ -156,6 +178,8 @@ final class CoMode implements CoView.Source {
         /** Members this post was delivered to mid-turn (not persisted). */
         final Set<String> steered = new HashSet<>();
         long t;
+        /** Number of the task this post opens (a section marker on the board), else 0. */
+        int task;
     }
 
     static CoMode current;
@@ -189,6 +213,10 @@ final class CoMode implements CoView.Source {
     final Object coordTurn = new Object();
     /** Board post number of the last assignment made for a user message (an older approval no longer counts). */
     volatile int userAssignedAt = 0;
+    /** Every task this board worked on, oldest first ({n, task, startedPost, outcome, verified}); the last is current. */
+    final List<JSONObject> tasks = new ArrayList<>();
+    /** Posts before the current task's first post (0 for the board's first task). */
+    int taskStart = 0;
     static final int MAX_STEERS_PER_TURN = 8, PEER_WAKES_PER_ROUND = 2, MAX_FIX_CYCLES = 3;
     volatile boolean closing;
     static final int MAX_TURNS = 80, MEMBER_TURNS = 14, HARD_MAX_WORKERS = 8, MIN_WORKERS = 1;
@@ -215,6 +243,11 @@ final class CoMode implements CoView.Source {
         c.model = a.modelName();
         c.brief = "Splits the task, assigns co-workers, reviews results and reports to you.";
         members.add(c);
+        try {
+            tasks.add(new JSONObject().put("n", 1).put("task", task).put("startedPost", 1).put("outcome", "")
+                              .put("verified", false));
+        } catch (JSONException ignored) {
+        }
     }
     /**
      * Resolves the co-worker and verifier models from their specs ("" = same as chat / same as co-workers). A model
@@ -276,9 +309,16 @@ final class CoMode implements CoView.Source {
         changed();
         if (fellBack != null)
             say("The co-worker model " + fellBack + " isn't available any more, so co-workers use the chat model.");
-        String planPrompt = PLAN_PROMPT.replace("{TASK}", task).replace("{MIN}", String.valueOf(MIN_WORKERS))
-                                    .replace("{MAX}", String.valueOf(HARD_MAX_WORKERS));
-        String reply = turn(coord, planPrompt, true, false);
+        JSONObject plan = planTurn(coord, PLAN_PROMPT.replace("{RULES}", PLAN_RULES));
+        // /co always runs a team (at least MIN_WORKERS co-workers + verifier); there is no "answer directly" path.
+        plan(plan);
+        startWork();
+    }
+    /** The coordinator's planning turn (one retry when the reply is not JSON); null when it gave no usable plan. */
+    JSONObject planTurn(Member coord, String prompt) throws Exception {
+        prompt = prompt.replace("{MIN}", String.valueOf(MIN_WORKERS)).replace("{MAX}", String.valueOf(HARD_MAX_WORKERS))
+                         .replace("{TASK}", task);
+        String reply = turn(coord, prompt, true, false);
         checkAbort(coord);
         JSONObject plan = json(reply);
         if (plan == null && !stopped) {
@@ -290,21 +330,90 @@ final class CoMode implements CoView.Source {
         coord.status = "waiting";
         if (stopped)
             throw new java.io.IOException("Stopped");
-        // /co always runs a team (at least MIN_WORKERS co-workers + verifier); there is no "answer directly" path.
-        plan(plan);
+        return plan;
+    }
+    /** Narrates the plan, posts each assigned co-worker's brief on the board and runs the verify/review loop. */
+    void startWork() throws Exception {
         // Chat narration stays short; full briefs live on the board / live view.
         List<String> names = new ArrayList<>();
         for (Member m : snapshot())
-            if (m.role.equals("worker"))
+            if (m.role.equals("worker") && !m.offTask)
                 names.add(m.name);
         say("**Plan:** " + (names.size() == 1 ? "1 co-worker — " : names.size() + " co-workers — ")
                 + String.join(", ", names) + ". @verifier checks each part as soon as it's done. Working…");
         phase = "Working";
         round = 1;
         for (Member m : snapshot())
-            if (m.role.equals("worker"))
+            if (m.role.equals("worker") && !m.offTask)
                 post("coordinator", "@" + m.name + " " + m.brief);
         loop();
+    }
+    /**
+     * A new request in a conversation that already has a board: the same team continues on the same board as a new
+     * task section. Members keep their OpenCode sessions and context; the coordinator plans the new task, reassigning
+     * existing co-workers by name or adding new ones. Co-workers it does not assign stay idle.
+     */
+    void continueBlocking() throws Exception {
+        Project.mkdir(dir);
+        startOutbox();
+        Member coord = member("coordinator");
+        int no = tasks.size();
+        phase = "Planning";
+        if (taskMarker(no) == null) {
+            Post p = new Post();
+            p.from = "you";
+            p.text = "New task #" + no + ": " + task.trim();
+            p.t = System.currentTimeMillis();
+            p.task = no;
+            p.to.add("coordinator");
+            synchronized (lock) {
+                p.n = posts.size() + 1;
+                posts.add(p);
+                try {
+                    tasks.get(no - 1).put("startedPost", p.n);
+                } catch (JSONException ignored) {
+                }
+                taskStart = p.n - 1;
+                lastSeen = posts.size();
+            }
+        }
+        writeBoard();
+        save();
+        changed();
+        if (fellBack != null)
+            say("The co-worker model " + fellBack + " isn't available any more, so co-workers use the chat model.");
+        StringBuilder earlier = new StringBuilder();
+        for (int i = 0; i < no - 1; i++) {
+            JSONObject t = tasks.get(i);
+            String out = t.optString("outcome", "");
+            earlier.append(t.optInt("n", i + 1)).append(". ").append(clip(t.optString("task", "").replace('\n', ' '), 300))
+                    .append(out.isEmpty() ? "" : " (" + out + ")").append('\n');
+        }
+        StringBuilder team = new StringBuilder();
+        for (Member m : snapshot())
+            if (m.role.equals("worker"))
+                team.append("- @").append(m.name).append(": ").append(shortBrief(m.brief))
+                        .append(m.status.equals("failed") ? " (failed last time)" : "").append('\n');
+        if (team.length() == 0)
+            team.append("(none yet)\n");
+        // A coordinator without a session (it failed before its first reply) gets the earlier board in the prompt.
+        String recap = coord.session.isEmpty() ? "The board so far:\n\n" + clip(boardText(0), 12000) + "\n\n" : "";
+        JSONObject plan = planTurn(coord, CONTINUE_PROMPT.replace("{RULES}", PLAN_RULES.replace("\"title\":\"2-5 word "
+                + "title\"", "\"title\":\"the board title: keep it unless a better 2-5 word title now fits the whole "
+                + "board\"")).replace("{TITLE}", title).replace("{BOARD}", new File(dir, "board.md").getAbsolutePath())
+                .replace("{TASKS}", earlier.toString()).replace("{NO}", String.valueOf(no))
+                .replace("{MEMBERS}", team.toString()).replace("{RECAP}", recap));
+        plan(plan);
+        startWork();
+    }
+    /** The section marker post that opens task {@code no}, else null. */
+    Post taskMarker(int no) {
+        synchronized (lock) {
+            for (Post p : posts)
+                if (p.task == no)
+                    return p;
+        }
+        return null;
     }
     /**
      * Continues a run restored from state.json after the app process died (update, force stop, low memory):
@@ -312,6 +421,10 @@ final class CoMode implements CoView.Source {
      */
     void resumeBlocking() throws Exception {
         startOutbox();
+        if (tasks.size() > 1 && phase.equals("Planning")) {
+            continueBlocking(); // a later task that was still being planned: plan it again on the same board
+            return;
+        }
         if (countRole("worker") == 0) {
             synchronized (lock) {
                 members.removeIf(m -> !m.role.equals("coordinator"));
@@ -438,17 +551,14 @@ final class CoMode implements CoView.Source {
                 if (m == null) {
                     if (countRole("worker") >= HARD_MAX_WORKERS)
                         continue;
-                    m = new Member(name, "worker");
-                    m.brief = t;
-                    m.model = modelLabel(m.role);
-                    synchronized (lock) {
-                        members.add(members.size() - 2, m);
-                    }
+                    addWorker(name, t);
+                    m = member(name);
                 }
-                if (m.stopped)
+                if (m.stopped || !m.role.equals("worker") && !m.role.equals("verifier"))
                     continue;
                 if (m.status.equals("failed"))
                     m.status = "waiting";
+                m.offTask = false;
                 m.verified = false;
                 m.fixCycles = 0;
                 post("coordinator", "@" + name + " " + t);
@@ -471,7 +581,7 @@ final class CoMode implements CoView.Source {
             changed();
             String report = turn(coord, FINAL_PROMPT.replace("{TITLE}", title).replace("{OUTCOME}",
                     result.equals("verified") ? "verified by @verifier" : "not fully verified")
-                                                .replace("{BOARD}", clip(boardText(0), 24000)).replace("{TASK}", task),
+                                                .replace("{BOARD}", clip(boardText(taskStart), 24000)).replace("{TASK}", task),
                     true, false);
             coord.status = "waiting";
             if (stopped)
@@ -590,7 +700,7 @@ final class CoMode implements CoView.Source {
     List<Member> unverified() {
         List<Member> out = new ArrayList<>();
         for (Member m : snapshot())
-            if (m.role.equals("worker") && !m.stopped && !m.status.equals("failed") && !m.verified)
+            if (m.role.equals("worker") && !m.offTask && !m.stopped && !m.status.equals("failed") && !m.verified)
                 out.add(m);
         return out;
     }
@@ -644,7 +754,7 @@ final class CoMode implements CoView.Source {
         int w = 0, f = 0;
         synchronized (lock) {
             for (Member m : members)
-                if (m.role.equals("worker")) {
+                if (m.role.equals("worker") && !m.offTask) {
                     w++;
                     if (m.status.equals("failed") || m.status.equals("paused"))
                         f++;
@@ -662,9 +772,9 @@ final class CoMode implements CoView.Source {
         StringBuilder b = new StringBuilder("**" + title + "**: " + (verified ? "verified." : "finished without approval.")
                 + "\n\n");
         for (Member m : snapshot()) {
-            if (!m.role.equals("worker"))
+            if (!m.role.equals("worker") || m.offTask)
                 continue;
-            Post p = lastFrom(m.name, 0);
+            Post p = lastFrom(m.name, taskStart);
             b.append("- **@").append(m.name).append("**: ")
                     .append(p == null ? (m.error.isEmpty() ? "no report" : "failed: " + firstLine(m.error))
                                       : clip(stripMentions(p.text), 300))
@@ -689,66 +799,91 @@ final class CoMode implements CoView.Source {
     static String kebab(String s) {
         return s.toLowerCase(Locale.ROOT).replace("@", "").replaceAll("[^a-z0-9-]+", "-").replaceAll("^-+|-+$", "");
     }
-    /** Build members from the coordinator's JSON plan; fall back to one co-worker doing the whole task. */
+    /**
+     * Build members from the coordinator's JSON plan; fall back to one co-worker doing the whole task. A name that
+     * matches an existing co-worker (a later task on the same board) reassigns it: new brief, same session and context.
+     * Only the co-workers named here work on this task; the verifier and monitor are added once per board.
+     */
     void plan(JSONObject o) {
+        List<String> assigned = new ArrayList<>();
         if (o != null) {
             String t = o.optString("title", "").trim();
             if (!t.isEmpty())
                 title = t;
             verifierPlan = o.optString("verifier", "");
             JSONArray w = o.optJSONArray("workers");
-            for (int i = 0; w != null && i < w.length() && i < HARD_MAX_WORKERS; i++) {
+            for (int i = 0; w != null && i < w.length() && assigned.size() < HARD_MAX_WORKERS; i++) {
                 JSONObject x = w.optJSONObject(i);
                 if (x == null)
                     continue;
                 String name = kebab(x.optString("name", "worker-" + (i + 1)));
-                if (name.isEmpty() || member(name) != null || name.equals("verifier") || name.equals("monitor")
-                        || name.equals("coordinator") || name.equals("all") || name.equals("you"))
-                    name = "worker-" + (i + 1);
-                Member m = new Member(name, "worker");
                 String ev = x.optString("evidence", "").trim();
-                m.brief = "Owns: " + x.optString("owns", "?") + ". Must not touch: " + x.optString("avoid", "files owned "
+                String brief = "Owns: " + x.optString("owns", "?") + ". Must not touch: " + x.optString("avoid", "files owned "
                                   + "by other members") + ". Done when: " + x.optString("done", "the piece works") + "."
                         + " Evidence to report: " + (ev.isEmpty() ? "the commands you ran and files you read, with their key output" : ev)
                         + ".";
-                m.model = modelLabel(m.role);
-                synchronized (lock) {
-                    members.add(m);
+                Member ex = member(name);
+                if (!name.isEmpty() && ex != null && ex.role.equals("worker") && !assigned.contains(name)) {
+                    reassign(ex, brief);
+                    assigned.add(name);
+                    continue;
                 }
+                if (name.isEmpty() || ex != null || name.equals("verifier") || name.equals("monitor")
+                        || name.equals("coordinator") || name.equals("all") || name.equals("you"))
+                    name = freeName("worker", i + 1);
+                if (countRole("worker") >= HARD_MAX_WORKERS)
+                    continue;
+                addWorker(name, brief);
+                assigned.add(name);
             }
         }
         // Generic minimum team, independent of what the task is: a hands-on track and an independent cross-check.
-        if (countRole("worker") == 0)
-            addWorker("investigate", "Owns: the whole task, hands-on: investigate with tool calls (run commands, read "
+        if (assigned.isEmpty()) {
+            String brief = "Owns: the whole task, hands-on: investigate with tool calls (run commands, read "
                     + "files) and make any changes the task needs. Must not touch: nothing outside the task. Done when: "
                     + "the task is answered or implemented and checked. Evidence to report: every command run and file "
-                    + "read, with the key output.");
-        if (countRole("worker") < MIN_WORKERS) {
-            String first = "";
-            synchronized (lock) {
-                for (Member m : members)
+                    + "read, with the key output.";
+            Member ex = member("investigate");
+            if (ex == null && countRole("worker") >= HARD_MAX_WORKERS)
+                for (Member m : snapshot())
                     if (m.role.equals("worker")) {
-                        first = m.name;
+                        ex = m;
                         break;
                     }
+            if (ex != null && ex.role.equals("worker")) {
+                reassign(ex, brief);
+                assigned.add(ex.name);
+            } else {
+                String name = ex == null ? "investigate" : freeName("investigate", 2);
+                addWorker(name, brief);
+                assigned.add(name);
             }
-            addWorker(member("cross-check") == null ? "cross-check" : "cross-check-2",
+        }
+        if (assigned.size() < MIN_WORKERS) {
+            String first = assigned.get(0);
+            addWorker(member("cross-check") == null ? "cross-check" : freeName("cross-check", 2),
                     "Owns: an independent cross-check of the task: establish the same facts or results with DIFFERENT "
                     + "commands, files or sources than @" + first + " uses, and report where you agree or disagree. "
                     + "Must not touch: files @" + first + " edits (read-only on those). Done when: every key fact has "
                     + "independent evidence. Evidence to report: every command run and file read, with the key output.");
         }
-        Member v = new Member("verifier", "verifier");
-        v.brief = "Checks each co-worker's report as soon as it is posted: re-runs the key commands, reads the changed "
-                + "files, runs the checks; sends issues to the author and posts `@coordinator VERIFIED @<author>` "
-                + "for each part that is right.";
-        v.model = verifierLabel;
-        Member mon = new Member("monitor", "monitor");
-        mon.brief = "Native watcher: reports failures and stalls to the coordinator.";
-        mon.model = "native";
-        synchronized (lock) {
-            members.add(v);
-            members.add(mon);
+        if (member("verifier") == null) {
+            Member v = new Member("verifier", "verifier");
+            v.brief = "Checks each co-worker's report as soon as it is posted: re-runs the key commands, reads the changed "
+                    + "files, runs the checks; sends issues to the author and posts `@coordinator VERIFIED @<author>` "
+                    + "for each part that is right.";
+            v.model = verifierLabel;
+            synchronized (lock) {
+                members.add(v);
+            }
+        }
+        if (member("monitor") == null) {
+            Member mon = new Member("monitor", "monitor");
+            mon.brief = "Native watcher: reports failures and stalls to the coordinator.";
+            mon.model = "native";
+            synchronized (lock) {
+                members.add(mon);
+            }
         }
         try {
             Project.write(new File(dir, "co.json"), new JSONObject().put("title", title).put("task", task).toString());
@@ -756,12 +891,39 @@ final class CoMode implements CoView.Source {
         }
         changed();
     }
+    /** Gives an existing co-worker a new brief for this task (its session and context stay). */
+    void reassign(Member m, String brief) {
+        synchronized (lock) {
+            m.brief = brief;
+            m.offTask = false;
+            m.verified = false;
+            m.fixCycles = 0;
+            if (m.status.equals("failed")) {
+                m.status = "waiting";
+                m.error = "";
+            }
+        }
+    }
+    /** {@code base-n} (n counting up from {@code from}) that no member uses yet. */
+    String freeName(String base, int from) {
+        int n = Math.max(1, from);
+        while (member(base + "-" + n) != null)
+            n++;
+        return base + "-" + n;
+    }
+    /** A new co-worker on this task, listed before the verifier and monitor. */
     void addWorker(String name, String brief) {
         Member m = new Member(name, "worker");
         m.brief = brief;
         m.model = modelLabel(m.role);
         synchronized (lock) {
-            members.add(m);
+            int at = members.size();
+            for (int i = 0; i < members.size(); i++)
+                if (members.get(i).role.equals("verifier") || members.get(i).role.equals("monitor")) {
+                    at = i;
+                    break;
+                }
+            members.add(at, m);
         }
     }
     static String shortBrief(String brief) {
@@ -805,8 +967,10 @@ final class CoMode implements CoView.Source {
                 author.lastPost = p.n;
                 author.log.add(new Entry("post", p.text));
             }
-            if (report)
+            if (report) {
                 author.verified = false; // a new report needs a new check
+                author.offTask = false; // an idle co-worker that reports takes part in this task's verification
+            }
             if (author != null && author.role.equals("verifier") && approvesPart(p.text) && !issues) {
                 // VERIFIED for the authors it names, else for the reports that woke this verifier turn.
                 for (Member w : members)
@@ -978,6 +1142,7 @@ final class CoMode implements CoView.Source {
                 continue;
             if (m.status.equals("failed"))
                 m.status = "waiting";
+            m.offTask = false;
             m.verified = false;
             m.fixCycles = 0;
             userAssignedAt = post("coordinator", "@" + name + " " + t).n;
@@ -1020,7 +1185,8 @@ final class CoMode implements CoView.Source {
     boolean unread(Member x) {
         synchronized (lock) {
             for (Post p : posts)
-                if (p.n > x.readUpTo && !p.from.equals(x.name) && mentions(p, x) && !x.steeredPosts.contains(p.n))
+                if (p.n > x.readUpTo && p.n > taskStart && !p.from.equals(x.name) && mentions(p, x)
+                        && !x.steeredPosts.contains(p.n)) // an earlier task's posts wake nobody
                     return true;
         }
         return false;
@@ -1049,8 +1215,17 @@ final class CoMode implements CoView.Source {
                 .toString();
     }
     String boardText(int from) {
-        StringBuilder b = new StringBuilder("# Co mode board: ").append(title).append("\n\nTask: ").append(task).append("\n\n");
+        StringBuilder b = new StringBuilder("# Co mode board: ").append(title).append("\n\n");
         synchronized (lock) {
+            if (tasks.size() > 1) {
+                b.append("Tasks:\n");
+                for (JSONObject t : tasks)
+                    b.append(t.optInt("n")).append(". ").append(clip(t.optString("task").trim().replace('\n', ' '), 400))
+                            .append(" (from #").append(t.optInt("startedPost")).append(")\n");
+                b.append("\nCurrent task (#").append(tasks.size()).append("): ");
+            } else
+                b.append("Task: ");
+            b.append(task).append("\n\n");
             b.append("Members:\n");
             for (Member m : members)
                 b.append("- @").append(m.name).append(" (").append(m.role).append(")")
@@ -1075,7 +1250,7 @@ final class CoMode implements CoView.Source {
         StringBuilder b = new StringBuilder();
         for (Member m : snapshot())
             if (m.role.equals("worker"))
-                b.append("- @").append(m.name).append(": ").append(m.status)
+                b.append("- @").append(m.name).append(": ").append(m.offTask ? "idle, not on this task" : m.status)
                         .append(m.error.isEmpty() ? "" : " (" + firstLine(m.error) + ")").append('\n');
         return b.toString();
     }
@@ -1091,7 +1266,7 @@ final class CoMode implements CoView.Source {
         synchronized (lock) {
             if (m.queued || m.turnStart > 0 || stopped || closing || m.userPaused || m.stopped)
                 return;
-            if (m.turns >= MEMBER_TURNS || totalTurns >= MAX_TURNS) {
+            if (m.taskTurns >= MEMBER_TURNS || totalTurns >= MAX_TURNS) {
                 m.activity = "Turn limit reached";
                 return;
             }
@@ -1123,7 +1298,7 @@ final class CoMode implements CoView.Source {
                     m.started = true;
                     prompt = "You are @" + m.name + " (" + (m.role.equals("worker") ? "co-worker" : m.role)
                             + ") in Co mode \"" + title + "\".\n\nOverall task: " + task + "\n\nYour brief: " + m.brief
-                            + "\n\nThe board so far:\n\n" + boardText(0)
+                            + "\n\nThe board so far:\n\n" + boardText(taskStart)
                             + "\nDo your part now. Your final reply is posted to the board: start it with @mentions.";
                 } else if (m.nudge) {
                     m.nudge = false;
@@ -1168,6 +1343,7 @@ final class CoMode implements CoView.Source {
         synchronized (lock) {
             m.steersThisTurn = 0;
             m.turns++;
+            m.taskTurns++;
             m.error = "";
             m.turnStart = System.currentTimeMillis();
             m.status = "thinking";
@@ -1344,6 +1520,14 @@ final class CoMode implements CoView.Source {
                 JSONArray ms = new JSONArray();
                 for (Member m : members) ms.put(memberJson(m));
                 o.put("members", ms);
+                JSONArray ts = new JSONArray();
+                for (int i = 0; i < tasks.size(); i++) {
+                    JSONObject t = new JSONObject(tasks.get(i).toString());
+                    if (i == tasks.size() - 1)
+                        t.put("task", task).put("outcome", outcome).put("verified", verified);
+                    ts.put(t);
+                }
+                o.put("tasks", ts).put("taskNo", tasks.size());
                 JSONArray ps = new JSONArray();
                 for (Post p : posts)
                     if (p.n > since)
@@ -1363,7 +1547,7 @@ final class CoMode implements CoView.Source {
                 .put("busyMs", m.busyMs).put("runningSince", run).put("brief", m.brief).put("paused", m.userPaused)
                 .put("stopped", m.stopped).put("error", firstLine(m.error)).put("logCount", m.log.size())
                 .put("session", m.session).put("readUpTo", m.readUpTo).put("started", m.started)
-                .put("lastPost", m.lastPost);
+                .put("lastPost", m.lastPost).put("taskTurns", m.taskTurns).put("offTask", m.offTask);
         JSONArray tail = new JSONArray();
         for (int i = Math.max(0, m.log.size() - 3); i < m.log.size(); i++) {
             Entry e = m.log.get(i);
@@ -1375,8 +1559,9 @@ final class CoMode implements CoView.Source {
         return j;
     }
     static JSONObject postJson(Post p) throws JSONException {
-        return new JSONObject().put("n", p.n).put("from", p.from).put("to", new JSONArray(p.to)).put("text", p.text)
+        JSONObject j = new JSONObject().put("n", p.n).put("from", p.from).put("to", new JSONArray(p.to)).put("text", p.text)
                 .put("t", p.t);
+        return p.task > 0 ? j.put("task", p.task) : j;
     }
     @Override
     public String log(String name, int since) {
@@ -1474,12 +1659,86 @@ final class CoMode implements CoView.Source {
      * the app process died. Members that were mid-turn get a "continue" nudge. Returns null if there is nothing usable.
      */
     static CoMode restore(MainActivity a, File dir, File cwd, String chatKey, String runProject, String runChat) {
+        return restore(a, dir, cwd, chatKey, runProject, runChat, null);
+    }
+    /**
+     * Continues a conversation's board with a new task from the user (see {@link #continueBlocking}): everything on
+     * the board stays (members with their sessions, briefs, logs and stats, posts and their numbering); the per-task
+     * state starts over. Returns null if the board cannot be read.
+     */
+    static CoMode continueOn(MainActivity a, File dir, File cwd, String task, String chatKey, String runProject,
+                             String runChat) {
+        CoMode co = restore(a, dir, cwd, chatKey, runProject, runChat, task);
+        if (co == null)
+            return null;
+        try {
+            co.nextTask();
+        } catch (JSONException e) {
+            return null;
+        }
+        return co;
+    }
+    /** Opens the next task on this board: the earlier one keeps its outcome; per-task counters and flags reset. */
+    void nextTask() throws JSONException {
+        synchronized (lock) {
+            JSONObject last = tasks.get(tasks.size() - 1);
+            if (last.optString("outcome", "").isEmpty())
+                last.put("outcome", savedOutcome.isEmpty() ? "interrupted" : savedOutcome);
+            tasks.add(new JSONObject().put("n", tasks.size() + 1).put("task", task).put("startedPost", posts.size() + 1)
+                              .put("outcome", "").put("verified", false));
+            taskStart = posts.size();
+            lastSeen = posts.size();
+            round = 0;
+            verified = false;
+            verifiedAt = -1;
+            verdictPost = 0;
+            outcome = "";
+            ended = 0;
+            live = true;
+            phase = "Planning";
+            totalTurns = 0;
+            userAssignedAt = 0;
+            for (Member m : members) {
+                m.taskTurns = 0;
+                m.verified = false;
+                m.fixCycles = 0;
+                m.peerWakes = 0;
+                m.peerWakeRound = 0;
+                m.nudge = false;
+                m.stopped = false;
+                m.userPaused = false;
+                m.error = "";
+                m.status = "waiting";
+                m.activity = "";
+                m.offTask = m.role.equals("worker");
+            }
+        }
+    }
+    /** The outcome state.json was saved with ("interrupted" while it was live), for {@link #continueOn}. */
+    String savedOutcome = "";
+    /** Rebuilds a run from state.json; {@code newTask} (not null) is the next task on that board. */
+    static CoMode restore(MainActivity a, File dir, File cwd, String chatKey, String runProject, String runChat,
+                          String newTask) {
         try {
             JSONObject o = new JSONObject(Project.read(new File(dir, "state.json")));
-            String task = o.optString("task", "");
-            if (task.isEmpty())
+            String saved = o.optString("task", "");
+            String task = newTask != null ? newTask : saved;
+            if (task.isEmpty() || saved.isEmpty())
                 return null;
             CoMode co = new CoMode(a, dir, cwd, task, chatKey, runProject, runChat);
+            co.savedOutcome = o.optString("outcome", "");
+            JSONArray ts = o.optJSONArray("tasks");
+            if (ts != null && ts.length() > 0) {
+                co.tasks.clear();
+                for (int i = 0; i < ts.length(); i++) {
+                    JSONObject t = ts.optJSONObject(i);
+                    if (t != null)
+                        co.tasks.add(t);
+                }
+            } else // a board saved before it could hold several tasks: its one task
+                co.tasks.get(0).put("task", saved).put("outcome", co.savedOutcome)
+                        .put("verified", o.optBoolean("verified", false));
+            co.taskStart = Math.max(0, co.tasks.get(co.tasks.size() - 1).optInt("startedPost", 1) - 1);
             co.title = o.optString("title", co.title);
             co.verifierPlan = o.optString("verifierPlan", "");
             co.phase = o.optString("phase", "Working");
@@ -1507,6 +1766,8 @@ final class CoMode implements CoView.Source {
                 m.tokens = j.optLong("tokens", 0);
                 m.busyMs = j.optLong("busyMs", 0);
                 m.readUpTo = j.optInt("readUpTo", 0);
+                m.taskTurns = j.optInt("taskTurns", m.turns);
+                m.offTask = j.optBoolean("offTask", false);
                 m.lastPost = j.optInt("lastPost", 0);
                 m.started = j.optBoolean("started", m.turns > 0);
                 m.stopped = j.optBoolean("stopped", false);
@@ -1519,7 +1780,7 @@ final class CoMode implements CoView.Source {
                 for (int k = 0; lg != null && k < lg.length(); k++) {
                     JSONObject e = lg.optJSONObject(k);
                     if (e != null)
-                        m.log.add(new Entry(e.optString("k"), e.optString("x")));
+                        m.log.add(new Entry(e.optString("k"), e.optString("x"), e.optLong("t", System.currentTimeMillis())));
                 }
                 co.members.add(m);
             }
@@ -1535,6 +1796,7 @@ final class CoMode implements CoView.Source {
                 p.from = j.optString("from");
                 p.text = j.optString("text");
                 p.t = j.optLong("t", 0);
+                p.task = j.optInt("task", 0);
                 JSONArray to = j.optJSONArray("to");
                 for (int k = 0; to != null && k < to.length(); k++) p.to.add(to.optString(k));
                 co.posts.add(p);
@@ -1733,9 +1995,9 @@ final class CoMode implements CoView.Source {
                 done++;
         }
         if (!live)
-            return (outcome.equals("verified") ? "Verified" : outcome.equals("answered") ? "Answered"
+            return (tasks.size() > 1 ? "Task " + tasks.size() + " · " : "") + (outcome.equals("verified") ? "Verified" : outcome.equals("answered") ? "Answered"
                     : outcome.equals("stopped") ? "Stopped" : "Finished") + " · " + elapsed();
-        StringBuilder b = new StringBuilder(phase);
+        StringBuilder b = new StringBuilder(tasks.size() > 1 ? "Task " + tasks.size() + " · " + phase : phase);
         if (round > 0)
             b.append(" · round ").append(round).append("/").append(maxRounds);
         if (w > 0)
