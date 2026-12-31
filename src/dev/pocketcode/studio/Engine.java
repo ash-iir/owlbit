@@ -536,6 +536,18 @@ final class Engine {
             return provider.equals("studio");
         }
     }
+    /**
+     * OpenAI-compatible base URL: people paste the full endpoint (".../v1/chat/completions"), but the SDK adds
+     * "/chat/completions" itself, which then 404s.
+     */
+    static String baseUrl(String url) {
+        String u = url == null ? "" : url.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        for (String tail : new String[] {"/chat/completions", "/completions", "/responses", "/messages", "/models"})
+            if (u.toLowerCase(Locale.ROOT).endsWith(tail)) { u = u.substring(0, u.length() - tail.length()); break; }
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        return u;
+    }
     private JSONObject rule(String action, String effect) throws JSONException {
         return new JSONObject().put("action", action).put("resource", "*").put("effect", effect);
     }
@@ -980,7 +992,7 @@ final class Engine {
                                         .put("name", "Studio")
                                         .put("env", new JSONArray().put("STUDIO_KEY"))
                                         .put("package", "@opencode/ai/providers/openai-compatible")
-                                        .put("settings", new JSONObject().put("baseURL", settings.url))
+                                        .put("settings", new JSONObject().put("baseURL", baseUrl(settings.url)))
                                         .put("models",
                                                 new JSONObject().put(settings.model,
                                                         new JSONObject()

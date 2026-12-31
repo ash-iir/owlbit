@@ -15,6 +15,7 @@ final class Reporter {
 
     static String title(String error) {
         String first = error == null ? "" : error.trim().split("\n", 2)[0];
+        first = first.replaceAll("\\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \\d{4}-\\d{2}-\\d{2}.*$", "").trim();
         if (first.length() > 90) first = first.substring(0, 90) + "…";
         return "Error: " + (first.isEmpty() ? "request stopped" : first);
     }
@@ -40,9 +41,12 @@ final class Reporter {
         File log = new File(c.getFilesDir(), "home/.local/share/opencode/log/opencode.log");
         List<String> engine = tail(log, 4000);
         List<String> errors = new ArrayList<>();
-        for (String l : engine)
-            if (l.startsWith("ERROR") || l.contains(" ERROR ") || l.contains("error=") || l.contains("UnexpectedStatus"))
+        for (String l : engine) {
+            if (l.contains("process daemon unavailable")) continue; // harmless, floods the log
+            if (l.contains("level=ERROR") || l.startsWith("ERROR") || l.contains("UnexpectedStatus")
+                    || (l.contains("level=WARN") && l.contains("error=")) || l.contains("HTTP 4") || l.contains("HTTP 5"))
                 errors.add(l);
+        }
         if (errors.size() > 40) errors = errors.subList(errors.size() - 40, errors.size());
         b.append("### Engine errors\n```\n").append(clip(String.join("\n", errors), 12000)).append("\n```\n\n");
         List<String> last = engine.subList(Math.max(0, engine.size() - 120), engine.size());
