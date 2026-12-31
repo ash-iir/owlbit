@@ -111,9 +111,8 @@ final class WebAgent {
                 }
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                    String sc = r.getUrl().getScheme();
-                    return sc == null || !(sc.equals("http") || sc.equals("https") || sc.equals("about") || sc.equals("data")
-                            || sc.equals("blob") || sc.equals("javascript"));
+                    // links that belong to a phone app (bankid:, intent://, verified app links on a tap) open it
+                    return AppLinks.override(c, v, r);
                 }
             });
             web.setWebChromeClient(new WebChromeClient() {

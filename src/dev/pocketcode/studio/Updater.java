@@ -84,7 +84,7 @@ final class Updater {
                 try {
                     JSONObject r = get(API + "/tags/v" + now);
                     String body = r.optString("body", "");
-                    if (!body.trim().isEmpty())
+                    if (!cleanNotes(body).isEmpty())
                         MAIN.post(() -> whatsNew(a, now, body));
                 } catch (Exception ignored) {
                 }
@@ -115,6 +115,8 @@ final class Updater {
                 if (!manual && tag.equals(a.prefs.getString(SKIP, "")))
                     return;
                 String apk = asset(r);
+                if (apk.isEmpty() && !manual)
+                    return; // this phone's file isn't uploaded yet: offer it on a later open
                 long size = assetSize(r, apk);
                 MAIN.post(() -> offer(a, tag.replaceFirst("^[vV]", ""), r.optString("body", ""), apk, size));
             } catch (Exception e) {
@@ -127,6 +129,43 @@ final class Updater {
     }
 
     /** The release asset for this phone: x86_64 on emulators/Chromebooks, arm64 otherwise. */
+    /** Release notes without the GitHub compare link and download hints (they mean nothing inside the app). */
+    static String cleanNotes(String body) {
+        StringBuilder b = new StringBuilder();
+        for (String l : (body == null ? "" : body).replace("\r", "").split("\n")) {
+            String t = l.trim();
+            if (t.startsWith("**Full Changelog**") || t.startsWith("Full Changelog") || t.startsWith("Download `"))
+                continue;
+            b.append(l).append('\n');
+        }
+        return b.toString().trim();
+    }
+    /** The downloaded APK is Owlbit {@code version} with native code for this phone; otherwise why not. */
+    static String verify(Context c, File apk, String version) {
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
+            if (pi == null || !c.getPackageName().equals(pi.packageName))
+                return "not an Owlbit package";
+            if (version != null && !version.isEmpty() && pi.versionName != null && compare(pi.versionName, version) != 0)
+                return "version " + pi.versionName;
+            boolean libs = false, mine = false;
+            try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(apk)) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> en = z.entries();
+                while (en.hasMoreElements() && !mine) {
+                    String n = en.nextElement().getName();
+                    if (!n.startsWith("lib/"))
+                        continue;
+                    libs = true;
+                    for (String abi : Build.SUPPORTED_ABIS)
+                        if (n.startsWith("lib/" + abi + "/"))
+                            mine = true;
+                }
+            }
+            return !libs || mine ? null : "built for another processor";
+        } catch (Exception e) {
+            return "unreadable";
+        }
+    }
     private static long assetSize(JSONObject r, String url) {
         JSONArray as = r.optJSONArray("assets");
         for (int i = 0; as != null && i < as.length(); i++) {
@@ -156,24 +195,25 @@ final class Updater {
     private static String asset(JSONObject r) {
         boolean x86 = Build.SUPPORTED_ABIS.length > 0 && Build.SUPPORTED_ABIS[0].startsWith("x86");
         JSONArray as = r.optJSONArray("assets");
-        String fallback = "";
+        String universal = "";
         for (int i = 0; as != null && i < as.length(); i++) {
             JSONObject x = as.optJSONObject(i);
             String n = x == null ? "" : x.optString("name").toLowerCase(java.util.Locale.ROOT);
-            if (!n.endsWith(".apk"))
+            // only finished uploads: a release is visible while CI still uploads its files
+            if (!n.endsWith(".apk") || !"uploaded".equals(x.optString("state", "uploaded")))
                 continue;
             if (n.contains(x86 ? "x86_64" : "arm64"))
                 return x.optString("browser_download_url");
-            if (fallback.isEmpty())
-                fallback = x.optString("browser_download_url");
+            if (!n.contains("arm64") && !n.contains("x86") && !n.contains("armeabi") && universal.isEmpty())
+                universal = x.optString("browser_download_url"); // an APK for every ABI
         }
-        return fallback;
+        return universal; // never another ABI's APK: "" = this phone's file isn't there yet
     }
 
     private static void whatsNew(MainActivity a, String version, String body) {
         Ui.Page pg = a.page("What\u2019s new", "Owlbit " + version);
         TextView t = a.label("", a.sp(14.5f), Ui.TEXT);
-        t.setText(a.markdown(body));
+        t.setText(a.markdown(cleanNotes(body)));
         t.setLineSpacing(0, 1.15f);
         pg.content.addView(t, a.lp(Ui.F, Ui.W));
         a.gap(pg.content, 20);
@@ -193,7 +233,8 @@ final class Updater {
         Ui.Page pg = a.page("Update available", "Owlbit " + version + "  \u00b7  you have " + current(a));
         pg.dialog.setOnDismissListener(d -> offering = false);
         TextView t = a.label("", a.sp(14.5f), Ui.TEXT);
-        t.setText(a.markdown(body.trim().isEmpty() ? "Bug fixes and improvements." : body));
+        String notes = cleanNotes(body);
+        t.setText(a.markdown(notes.isEmpty() ? "Bug fixes and improvements." : notes));
         t.setLineSpacing(0, 1.15f);
         pg.content.addView(t, a.lp(Ui.F, Ui.W));
         a.gap(pg.content, 18);
@@ -268,6 +309,18 @@ final class Updater {
                         throw new IOException("Couldn\u2019t save the download");
                     new File(apkFile.getPath() + ".ok").createNewFile();
                 }
+                if (verify(a, apkFile, version) != null) { // wrong or damaged file: download it once more
+                    clearCache(a, null);
+                    File part = new File(apkFile.getPath() + ".part");
+                    fetch(url, part, txt -> MAIN.post(() -> status.setText(txt)));
+                    if (!part.renameTo(apkFile))
+                        throw new IOException("save");
+                    if (verify(a, apkFile, version) != null) {
+                        clearCache(a, null);
+                        throw new IOException("The update for this phone isn\u2019t ready yet. Try again in a few minutes.");
+                    }
+                    new File(apkFile.getPath() + ".ok").createNewFile();
+                }
                 long total = apkFile.length();
                 try (InputStream in = new FileInputStream(apkFile); OutputStream out = s.openWrite("owlbit.apk", 0, total)) {
                     byte[] b = new byte[1 << 16];
@@ -298,9 +351,12 @@ final class Updater {
                         }
                         downloading = false;
                         if (st != PackageInstaller.STATUS_SUCCESS) {
-                            String msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                            if (st != PackageInstaller.STATUS_FAILURE_ABORTED)
+                                clearCache(app, null); // a file Android refused is never offered again as "Install"
                             MAIN.post(() -> {
-                                status.setText("Install didn\u2019t finish" + (msg == null ? "." : ": " + msg));
+                                status.setText(st == PackageInstaller.STATUS_FAILURE_ABORTED
+                                        ? "Install cancelled. Tap Install to try again."
+                                        : "Install didn\u2019t finish. Tap Install to try again.");
                                 failed.run();
                             });
                         }

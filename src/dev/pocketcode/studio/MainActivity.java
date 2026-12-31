@@ -6489,6 +6489,10 @@ public final class MainActivity extends Workspace {
                         where.setText(p.getHost() == null ? u : p.getHost());
                     }
                     @Override
+                    public boolean shouldOverrideUrlLoading(android.webkit.WebView v, android.webkit.WebResourceRequest r) {
+                        return AppLinks.override(MainActivity.this, v, r); // bankid:, intent://, app links → their app
+                    }
+                    @Override
                     public void onPageFinished(android.webkit.WebView v, String u) {
                         seen(v, u);
                     }

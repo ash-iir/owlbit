@@ -903,6 +903,9 @@ final class Browser {
         return INSTRUCTIONS.replace("{COOKIES}", new File(new File(c.getFilesDir(), "browser"), "cookies.txt").getPath());
     }
     static final String INSTRUCTIONS = "\n# Browser\n\n"
+            + "When a page hands off to a phone app (an identity or payment app, a sign-in app), Owlbit opens that "
+            + "app for the user by itself. Tell them in one short line to confirm there, then keep checking the page "
+            + "every few seconds in the same turn until it moves on (up to 10 minutes), and continue the task.\n"
             + "You have a fast built-in headless browser as the `browser_*` tools. Use it for anything on a website that "
             + "needs JavaScript or interaction (search boxes, forms, sign-ups, dashboards, multi-step pages); plain "
             + "reading of a known URL can still use webfetch. It works on text: `browser_markdown` / `browser_tree` "
