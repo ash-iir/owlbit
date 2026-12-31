@@ -38,7 +38,7 @@ final class Browser {
      * server does, so all sockets that accept connections live in Java.
      */
     static synchronized String url(Context c) {
-        if (!available(c) || !enabled())
+        if (!enabled() || (!WebAgent.on() && !available(c)))
             return null;
         try {
             startProxy();
@@ -485,6 +485,8 @@ final class Browser {
             return r;
         }
         String method = msg.optString("method");
+        if (WebAgent.on())
+            return webPost(msg, method, sid);
         Session s = session(sid);
         boolean fresh = false;
         if (s == null || "initialize".equals(method)) {
@@ -575,6 +577,82 @@ final class Browser {
         }
     }
 
+    /** MCP over the Chrome (WebView) engine: everything answered here, no Lightpanda process. */
+    private static Reply webPost(org.json.JSONObject msg, String method, String sid) {
+        Reply r = new Reply();
+        r.session = sid != null ? sid : "w" + sessionIds.incrementAndGet() + "-" + Long.toHexString(System.nanoTime());
+        try {
+            if (!msg.has("id")) {
+                r.code = 202;
+                return r;
+            }
+            org.json.JSONObject res;
+            org.json.JSONObject p = msg.optJSONObject("params");
+            if ("initialize".equals(method))
+                res = new org.json.JSONObject().put("protocolVersion", p != null ? p.optString("protocolVersion", "2025-06-18") : "2025-06-18")
+                        .put("capabilities", new org.json.JSONObject().put("tools", new org.json.JSONObject()))
+                        .put("serverInfo", new org.json.JSONObject().put("name", "owlbit-browser").put("version", "1"));
+            else if ("tools/list".equals(method)) {
+                org.json.JSONArray t = WebAgent.tools();
+                t.put(new org.json.JSONObject(HANDOFF));
+                res = new org.json.JSONObject().put("tools", t);
+            } else if ("tools/call".equals(method) && p != null) {
+                String name = p.optString("name");
+                org.json.JSONObject args = p.optJSONObject("arguments");
+                if (args == null)
+                    args = new org.json.JSONObject();
+                res = "handoff".equals(name) ? webHandoff(args) : WebAgent.get(app).call(name, args);
+            } else if ("ping".equals(method))
+                res = new org.json.JSONObject();
+            else {
+                r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("error",
+                        new org.json.JSONObject().put("code", -32601).put("message", "Method not found")).toString();
+                return r;
+            }
+            r.body = new org.json.JSONObject().put("jsonrpc", "2.0").put("id", msg.opt("id")).put("result", res).toString();
+        } catch (Exception e) {
+            r.code = 500;
+        }
+        return r;
+    }
+    /** Shows a page to the user (same cookie store as the agent's browser), then continues on the page they left. */
+    private static org.json.JSONObject webHandoff(org.json.JSONObject args) throws Exception {
+        WebAgent ag = WebAgent.get(app);
+        String reason = args.optString("reason", "").trim(), url = args.optString("url", "").trim();
+        if (url.isEmpty())
+            url = ag.url();
+        if (url == null || url.isEmpty() || "null".equals(url))
+            return WebAgent.error("No page to show: pass `url`.");
+        if (!args.optBoolean("force") && WebAgent.hasLogin(url))
+            return WebAgent.text("Not opened: this browser already has a login for " + Uri.parse(url).getHost()
+                    + ". Open the page yourself with browser_goto/browser_markdown and continue. Call handoff again with "
+                    + "force:true only if the user asked to see the page, or the page really asks for a human (sign-in "
+                    + "form, captcha, 2FA, approval).");
+        Shower sh = shower;
+        if (sh == null) {
+            notifyOpen(reason);
+            for (int i = 0; i < 30 * 60 && (sh = shower) == null; i++)
+                Thread.sleep(1000);
+            if (sh == null)
+                return WebAgent.error("The user didn't open the app within 30 minutes. Tell them the page is waiting.");
+        }
+        android.webkit.CookieManager.getInstance().flush();
+        Engine.HOLDS.incrementAndGet();
+        String done;
+        try {
+            done = sh.show(url, reason).get(30, java.util.concurrent.TimeUnit.MINUTES);
+        } catch (java.util.concurrent.TimeoutException te) {
+            done = null;
+        } finally {
+            Engine.HOLDS.decrementAndGet();
+        }
+        if (done == null)
+            return WebAgent.text("The user closed the page without finishing (or 30 minutes passed). Ask them what to do.");
+        android.webkit.CookieManager.getInstance().flush();
+        ag.go(done);
+        return WebAgent.text("The user tapped Done. Their login is in this browser (shared cookies) and it is now on "
+                + ag.url() + ". Read the page and continue.");
+    }
     private static Reply result(org.json.JSONObject msg, String text, boolean error) {
         Reply r = new Reply();
         try {

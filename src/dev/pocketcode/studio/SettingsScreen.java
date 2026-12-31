@@ -890,10 +890,15 @@ final class SettingsScreen {
                         index(links, Prefs.str(Prefs.OPEN_LINKS, "builtin")), i -> Prefs.put(Prefs.OPEN_LINKS, links[i]))));
         section(c, "AI Browser", null);
         LinearLayout ab = card(c);
-        ab.addView(a.settingRow("Agent browser", Browser.available(a)
-                ? "A fast headless browser built for agents. The agent opens pages, reads them as text and clicks or "
-                  + "fills fields by number, right on this phone. Turned off when JavaScript execution is Disabled."
-                : "Not included in this build.", null));
+        String[] engines = Browser.available(a) ? new String[] {"chrome", "lightpanda"} : new String[] {"chrome"};
+        ab.addView(a.settingRow("Agent browser engine",
+                "Chrome (built in) works on every site and shares logins with pages you open for the agent. "
+                + "Lightpanda is lighter and faster for simple pages, but big sites like Google may refuse it. "
+                + "Off when JavaScript execution is Disabled.",
+                a.dropdown(Browser.available(a) ? new String[] {"Chrome (works everywhere)", "Lightpanda (fast, light)"}
+                                                : new String[] {"Chrome (works everywhere)"},
+                        Math.max(0, index(engines, Prefs.str("browser.engine", "chrome"))),
+                        i -> Prefs.put("browser.engine", engines[i]))));
         section(c, "Browser Subagent", null);
         LinearLayout s = card(c);
         String[] js = {"review", "proceed", "disabled"};

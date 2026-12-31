@@ -248,7 +248,7 @@ final class Policy {
             s.append(text(b, ask, planOnly, Prefs.knowledgeWork(), Prefs.fast()));
         s.append(Toolbox.instructions(a));
         s.append(FINISH);
-        if (Browser.enabled() && Browser.available(a))
+        if (Browser.enabled() && (WebAgent.on() || Browser.available(a)))
             s.append(Browser.instructions(a));
         VoiceCall call = VoiceCall.active;
         if (call != null && !call.dictate)
