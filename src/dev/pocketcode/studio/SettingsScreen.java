@@ -888,6 +888,12 @@ final class SettingsScreen {
         b.addView(a.settingRow("Open links in", "Where links from the agent's replies open.",
                 a.dropdown(new String[] {"External Browser", "Built-in Browser"},
                         index(links, Prefs.str(Prefs.OPEN_LINKS, "builtin")), i -> Prefs.put(Prefs.OPEN_LINKS, links[i]))));
+        section(c, "AI Browser", null);
+        LinearLayout ab = card(c);
+        ab.addView(a.settingRow("Agent browser", Browser.available(a)
+                ? "A fast headless browser built for agents. The agent opens pages, reads them as text and clicks or "
+                  + "fills fields by number, right on this phone. Turned off when JavaScript execution is Disabled."
+                : "Not included in this build.", null));
         section(c, "Browser Subagent", null);
         LinearLayout s = card(c);
         String[] js = {"review", "proceed", "disabled"};

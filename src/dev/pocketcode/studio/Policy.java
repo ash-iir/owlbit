@@ -132,6 +132,8 @@ final class Policy {
             out.put(rule("webfetch", "*", "deny"));
             out.put(rule("websearch", "*", "deny"));
         }
+        // The built-in browser follows the browser policy (Settings › Browser): on unless disabled.
+        out.put(rule("browser_*", "*", Browser.enabled() ? "allow" : "deny"));
         // Last match wins → emit allow, then ask, then deny (Deny > Ask > Allow).
         List<Rule> user = allRules();
         for (String effect : new String[] {"allow", "ask", "deny"})
@@ -162,9 +164,10 @@ final class Policy {
     /** OpenCode "mcp" config ({servers:{...}}) or null. */
     JSONObject mcp() throws JSONException {
         JSONObject src = PluginsScreen.mcp();
-        if (src.length() == 0)
-            return null;
         JSONObject servers = new JSONObject();
+        String browser = Browser.url(a); // the built-in AI browser (browser_* tools)
+        if (browser != null)
+            servers.put("browser", new JSONObject().put("type", "remote").put("url", browser).put("disabled", false));
         for (Iterator<String> it = src.keys(); it.hasNext();) {
             String name = it.next();
             JSONObject s = src.optJSONObject(name);
@@ -204,7 +207,8 @@ final class Policy {
             }
             boolean enabled = s.has("enabled") ? s.optBoolean("enabled", true) : !s.optBoolean("disabled", false);
             o.put("disabled", !enabled);
-            servers.put(name, o);
+            if (!"browser".equals(name)) // the built-in browser keeps its name
+                servers.put(name, o);
         }
         if (servers.length() == 0)
             return null;
@@ -242,6 +246,8 @@ final class Policy {
             s.append(text(b, ask, planOnly, Prefs.knowledgeWork(), Prefs.fast()));
         s.append(Toolbox.instructions(a));
         s.append(FINISH);
+        if (Browser.enabled() && Browser.available(a))
+            s.append(Browser.INSTRUCTIONS);
         VoiceCall call = VoiceCall.active;
         if (call != null && !call.dictate)
             s.append("\n# Voice call\n\nThe user is talking to you in a live voice call right now. Their messages are "

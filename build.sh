@@ -61,6 +61,22 @@ elif ! test -f "$runtime"; then
     mv "$runtime.part" "$runtime"
 fi
 
+# Lightpanda (AGPL-3.0): the agent's headless browser, the unmodified upstream static binary shipped as a separate
+# program in lib/<abi>/liblightpanda.so (source: https://github.com/lightpanda-io/browser, licenses/lightpanda.txt).
+lpv=1.0.11
+case "$abi" in
+    arm64-v8a) lpa=aarch64 lps=268c9038ea8cdc0764a1fd55bbaa036bc22fed42722f7a948cfcaa3af4c9130b ;;
+    x86_64) lpa=x86_64 lps=4ca13ed80b1c0d5b144405874e17561bc3fac99ed2d8d64458ebc2d591f2e42e ;;
+esac
+mkdir -p build/tools
+lp=build/tools/lightpanda-$lpv-$lpa
+if ! test -s "$lp"; then
+    curl -fsSL --retry 3 "https://github.com/lightpanda-io/browser/releases/download/$lpv/lightpanda-$lpa-linux-musl" -o "$lp.part"
+    echo "$lps  $lp.part" | sha256sum -c -
+    mv "$lp.part" "$lp"
+fi
+export LP_BIN="$lp" LP_ABI="$abi"
+
 # Signing key: $OWLBIT_KEYSTORE / $OWLBIT_KEYSTORE_PASSWORD_FILE, else a local key created on first build.
 # APKs signed with a different key can't update an installed copy.
 umask 077
@@ -89,6 +105,7 @@ import os, zipfile
 with zipfile.ZipFile('build/unsigned.apk','a') as z, zipfile.ZipFile('build/base.apk') as base:
     for f in base.infolist(): z.writestr(f, base.read(f))
     z.write('build/dex/classes.dex','classes.dex',zipfile.ZIP_DEFLATED)
+    z.write(os.environ['LP_BIN'],'lib/'+os.environ['LP_ABI']+'/liblightpanda.so',zipfile.ZIP_DEFLATED)
     have = set(z.namelist())
     for f in sorted(os.listdir('licenses')):
         if 'assets/licenses/'+f not in have: z.write('licenses/'+f,'assets/licenses/'+f,zipfile.ZIP_DEFLATED)

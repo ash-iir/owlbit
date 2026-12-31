@@ -5622,7 +5622,7 @@ public final class MainActivity extends Workspace {
             if (body.isEmpty())
                 body = "Research the project and write an implementation plan for the next step.";
         } else if (body.startsWith("/browser")) {
-            body = "Use the webfetch / websearch tools to browse the web as needed for this task.\n\n"
+            body = "Use the built-in browser (browser_* tools) and websearch to work on the web as needed for this task.\n\n"
                     + body.substring(8).trim();
         }
         if (chatName.isEmpty())
