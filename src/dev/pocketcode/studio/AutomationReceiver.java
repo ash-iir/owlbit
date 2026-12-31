@@ -7,9 +7,11 @@ import java.util.*;
 import org.json.*;
 
 /**
- * Fires scheduled automations (AlarmManager, exact setExactAndAllowWhileIdle when allowed, else inexact). On fire it re-arms the next run and
- * opens MainActivity with extra {@link #EXTRA} = automation id; if Android blocks the background activity start,
- * the "Automation due" notification opens it instead. Also re-arms everything on BOOT_COMPLETED.
+ * Fires scheduled automations (AlarmManager, exact setExactAndAllowWhileIdle when allowed, else inexact). On fire it
+ * dedupes by due time (lastFireToken), queues the run (AutomationQueue), re-arms the next occurrence and opens
+ * MainActivity with extras {@link #EXTRA} = id and {@link #EXTRA_DUE} = due; when the app may not open itself the
+ * "Automation due" notification opens it instead. Re-arms everything (with missed-run catch-up) on boot, package
+ * replace and time/time-zone changes. Stores per automation "nextDue" and "lastFireToken".
  */
 public final class AutomationReceiver extends BroadcastReceiver {
     static final String EXTRA = "automation";
@@ -36,21 +38,32 @@ public final class AutomationReceiver extends BroadcastReceiver {
         return null;
     }
 
-    /** Next fire time in millis for an automation, or -1 if manual/paused. */
-    static long next(JSONObject o, long now) {
+    static final String EXTRA_DUE = "due";
+    static final long CATCH_UP_WINDOW = 12L * 60 * 60 * 1000;
+    private static final Object LOCK = new Object();
+
+    /**
+     * Earliest fire time {@code >= after} (millis) for an automation, or -1 if manual/paused. Callers pass "now" for
+     * normal arming/display; only {@link #onReceive} passes the fire time + 1 s so a run never re-arms itself.
+     */
+    static long next(JSONObject o, long after) {
         if (!o.optBoolean("enabled", true))
             return -1;
         String sch = o.optString("schedule", "manual");
         Calendar c = Calendar.getInstance();
-        c.setTimeInMillis(now);
-        c.set(Calendar.SECOND, 0);
-        c.set(Calendar.MILLISECOND, 0);
         if ("hourly".equals(sch)) {
+            c.setTimeInMillis(after);
+            if (c.get(Calendar.MINUTE) == 0 && c.get(Calendar.SECOND) == 0 && c.get(Calendar.MILLISECOND) == 0)
+                return after;
+            // absolute +1 h, then truncate: DST-safe (no HOUR_OF_DAY arithmetic)
+            c.setTimeInMillis(after + 3600000L);
             c.set(Calendar.MINUTE, 0);
-            c.add(Calendar.HOUR_OF_DAY, 1);
+            c.set(Calendar.SECOND, 0);
+            c.set(Calendar.MILLISECOND, 0);
             return c.getTimeInMillis();
         }
-        if (!"daily".equals(sch) && !"weekly".equals(sch))
+        boolean weekly = "weekly".equals(sch);
+        if (!"daily".equals(sch) && !weekly)
             return -1;
         int h = 9, m = 0;
         try {
@@ -59,34 +72,59 @@ public final class AutomationReceiver extends BroadcastReceiver {
             m = Integer.parseInt(t[1].trim());
         } catch (Exception ignored) {
         }
-        c.set(Calendar.HOUR_OF_DAY, h);
-        c.set(Calendar.MINUTE, m);
-        if ("daily".equals(sch)) {
-            if (c.getTimeInMillis() <= now + 30000)
-                c.add(Calendar.DAY_OF_YEAR, 1);
-            return c.getTimeInMillis();
-        }
         int day = o.optInt("day", Calendar.MONDAY); // Calendar.SUNDAY=1 .. SATURDAY=7
-        c.set(Calendar.DAY_OF_WEEK, day);
-        while (c.getTimeInMillis() <= now + 30000) c.add(Calendar.WEEK_OF_YEAR, 1);
-        return c.getTimeInMillis();
+        c.setTimeInMillis(after);
+        int y = c.get(Calendar.YEAR), doy = c.get(Calendar.DAY_OF_YEAR);
+        for (int d = 0; d <= 8; d++) {
+            c.clear();
+            c.set(Calendar.YEAR, y);
+            c.set(Calendar.DAY_OF_YEAR, doy + d); // lenient: rolls into next year
+            c.set(Calendar.HOUR_OF_DAY, h);
+            c.set(Calendar.MINUTE, m);
+            long t = c.getTimeInMillis();
+            if (weekly && c.get(Calendar.DAY_OF_WEEK) != day)
+                continue;
+            if (t >= after)
+                return t;
+        }
+        return -1;
     }
 
-    private static PendingIntent pending(Context c, String id, int flags) {
+    /** Fresh read-modify-commit of long fields of one automation (only those keys change). */
+    /** Writes only these fields of one automation, through the shared store lock (no lost updates). */
+    static void putLongs(Context c, String id, String[] keys, long[] vals) {
+        AutomationStore.mutate(c, id, o -> {
+            for (int k = 0; k < keys.length; k++) {
+                if (vals[k] <= 0)
+                    o.remove(keys[k]);
+                else
+                    o.put(keys[k], vals[k]);
+            }
+        });
+    }
+
+    private static PendingIntent pending(Context c, String id, long due, int flags) {
         Intent i = new Intent(c, AutomationReceiver.class).setAction(ACTION).putExtra(EXTRA, id);
+        if (due > 0)
+            i.putExtra(EXTRA_DUE, due);
         return PendingIntent.getBroadcast(c, id.hashCode(), i, flags | PendingIntent.FLAG_IMMUTABLE);
     }
-    /** Arms (or cancels, for manual/paused) the alarm of one automation. */
+    /** Arms (or cancels, for manual/paused) the alarm of one automation at its next occurrence {@code >= now}. */
     static void schedule(Context c, JSONObject o) {
+        scheduleFrom(c, o, System.currentTimeMillis());
+    }
+    private static void scheduleFrom(Context c, JSONObject o, long after) {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
         String id = o.optString("id");
         if (am == null || id.isEmpty())
             return;
-        long t = next(o, System.currentTimeMillis());
-        PendingIntent p = pending(c, id, PendingIntent.FLAG_UPDATE_CURRENT);
-        am.cancel(p);
+        long t = next(o, after);
+        am.cancel(pending(c, id, 0, PendingIntent.FLAG_UPDATE_CURRENT));
+        if (find(c, id) != null) // a deleted automation has nothing to store
+            putLongs(c, id, new String[] {"nextDue"}, new long[] {t});
         if (t <= 0)
             return;
+        PendingIntent p = pending(c, id, t, PendingIntent.FLAG_UPDATE_CURRENT);
         // exact when allowed (USE_EXACT_ALARM / SCHEDULE_EXACT_ALARM): the inexact alarm got a 1 h window on Android 17
         boolean exact = android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
         try {
@@ -101,22 +139,52 @@ public final class AutomationReceiver extends BroadcastReceiver {
     static void cancel(Context c, String id) {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
         if (am != null)
-            am.cancel(pending(c, id, PendingIntent.FLAG_UPDATE_CURRENT));
+            am.cancel(pending(c, id, 0, PendingIntent.FLAG_UPDATE_CURRENT));
     }
-    /** Re-arms every automation (call from MainActivity.onCreate and on boot). */
+    /**
+     * Re-arms every automation (MainActivity.onCreate, boot, package replaced, time/zone change). First queues a
+     * missed run: stored nextDue in the past, within 12 h, after lastRun and not already queued by onReceive.
+     */
     static void scheduleAll(Context c) {
+        long now = System.currentTimeMillis();
         JSONArray arr = all(c);
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
-            if (o != null)
-                schedule(c, o);
+            if (o == null)
+                continue;
+            String id = o.optString("id");
+            long due = o.optLong("nextDue", 0);
+            if (!id.isEmpty() && o.optBoolean("enabled", true) && due > 0 && due < now && now - due <= CATCH_UP_WINDOW
+                    && due > o.optLong("lastRun", 0) && o.optLong("lastFireToken", 0) != due) {
+                putLongs(c, id, new String[] {"lastFireToken"}, new long[] {due});
+                try {
+                    AutomationQueue.add(c, id, due, true);
+                } catch (Exception ignored) {
+                }
+            }
+            schedule(c, o);
         }
     }
 
     @Override
     public void onReceive(Context c, Intent intent) {
+        final Context app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+        final Intent in = intent;
+        final PendingResult pr = goAsync();
+        new Thread(() -> {
+            try {
+                handleReceive(app, in);
+            } catch (Exception ignored) {
+            } finally {
+                pr.finish();
+            }
+        }, "automation-receiver").start();
+    }
+
+    private static void handleReceive(Context c, Intent intent) {
         String action = intent.getAction();
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
+                || Intent.ACTION_TIMEZONE_CHANGED.equals(action) || Intent.ACTION_TIME_CHANGED.equals(action)) {
             scheduleAll(c);
             return;
         }
@@ -126,16 +194,38 @@ public final class AutomationReceiver extends BroadcastReceiver {
         JSONObject o = find(c, id);
         if (o == null || !o.optBoolean("enabled", true))
             return;
-        schedule(c, o); // next occurrence
+        long now = System.currentTimeMillis();
+        long due = intent.getLongExtra(EXTRA_DUE, 0);
+        if (due <= 0) // alarm armed by an older build: fall back to the stored due time
+            due = o.optLong("nextDue", 0) > 0 && o.optLong("nextDue", 0) <= now ? o.optLong("nextDue", 0) : now;
+        if (o.optLong("lastFireToken", 0) == due) {
+            scheduleFrom(c, o, Math.max(due + 1000, now)); // already handled; just make sure the next one is armed
+            return;
+        }
+        putLongs(c, id, new String[] {"lastFireToken"}, new long[] {due});
+        try {
+            AutomationQueue.add(c, id, due, false);
+        } catch (Exception ignored) {
+        }
+        // re-arm from the fire time (+1 s) so this occurrence never re-arms itself; max(now) avoids a burst after a late delivery
+        scheduleFrom(c, o, Math.max(due + 1000, now));
         Intent open = new Intent(c, MainActivity.class)
                               .putExtra(EXTRA, id)
+                              .putExtra(EXTRA_DUE, due)
                               .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        notifyDue(c, o, open);
-        try {
-            c.startActivity(open);
-        } catch (Exception ignored) {
-            // background start blocked: the notification opens it
+        // Android 14+ silently drops a blocked background start (no exception), so decide up front:
+        // only an app on screen or one holding the overlay permission may open itself.
+        boolean canOpen = MainActivity.visible || android.provider.Settings.canDrawOverlays(c);
+        boolean started = false;
+        if (canOpen) {
+            try {
+                c.startActivity(open);
+                started = true;
+            } catch (Exception ignored) {
+            }
         }
+        if (!started)
+            notifyDue(c, o, open);
     }
     private static void notifyDue(Context c, JSONObject o, Intent open) {
         try {

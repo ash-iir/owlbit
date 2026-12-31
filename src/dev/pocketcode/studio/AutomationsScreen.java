@@ -31,12 +31,17 @@ final class AutomationsScreen {
         this.a = a;
     }
 
-    // ------------------------------------------------------------- storage
+    // ------------------------------------------------------------- storage (all writes go through AutomationStore)
     JSONArray all() {
-        return AutomationReceiver.all(a);
+        return AutomationStore.all(a);
     }
+    /** Writes back each automation in arr by id (never removes others, never resurrects deleted ones' siblings). */
     void save(JSONArray arr) {
-        Prefs.put(Prefs.AUTOMATIONS, arr.toString());
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null)
+                AutomationStore.put(a, o);
+        }
     }
     int indexOf(JSONArray arr, String id) {
         for (int i = 0; i < arr.length(); i++) {
@@ -47,60 +52,46 @@ final class AutomationsScreen {
         return -1;
     }
     void upsert(JSONObject o) {
-        JSONArray arr = all();
-        int i = indexOf(arr, o.optString("id"));
-        try {
-            if (i >= 0)
-                arr.put(i, o);
-            else
-                arr.put(o);
-        } catch (JSONException ignored) {
-        }
-        save(arr);
-        AutomationReceiver.schedule(a, o);
+        AutomationStore.put(a, o);
+        JSONObject cur = AutomationStore.find(a, o.optString("id"));
+        AutomationReceiver.schedule(a, cur != null ? cur : o);
     }
     void delete(String id) {
-        JSONArray arr = all();
-        int i = indexOf(arr, id);
-        if (i >= 0)
-            arr.remove(i);
-        save(arr);
+        AutomationStore.remove(a, id);
         AutomationReceiver.cancel(a, id);
+    }
+    /** Changes one automation from its stored (fresh) copy and re-arms it; null when it was deleted meanwhile. */
+    JSONObject mutate(String id, AutomationStore.Fn fn) {
+        JSONObject o = AutomationStore.mutate(a, id, fn);
+        if (o != null)
+            AutomationReceiver.schedule(a, o);
+        return o;
     }
 
     /**
-     * Call from MainActivity.onCreate / onNewIntent: if the intent carries extra "automation" (id), runs it via
-     * a.runPrompt and removes the extra. Returns true when it handled one.
+     * Call from MainActivity.handleIntent (onCreate / onNewIntent): when the intent carries extra "automation" (id),
+     * removes it, clears the "Automation due" notification and lets MainActivity start the queued run (the receiver
+     * queued it in AutomationQueue). Returns true when the extra was present.
      */
     static boolean handle(MainActivity a, Intent intent) {
         String id = intent == null ? null : intent.getStringExtra(AutomationReceiver.EXTRA);
         if (id == null)
             return false;
         intent.removeExtra(AutomationReceiver.EXTRA);
-        AutomationReceiver.clearNotification(a, id);
-        JSONObject o = AutomationReceiver.find(a, id);
-        if (o == null)
-            return false;
-        new AutomationsScreen(a).run(o);
+        if (!id.isEmpty())
+            AutomationReceiver.clearNotification(a, id);
+        a.drainAutomations();
         return true;
     }
-    /** Runs an automation now: records lastRun and starts the conversation. */
+    /** Run now: queues the automation (due now) and lets MainActivity start it once nothing else runs. */
     void run(JSONObject o) {
-        try {
-            o.put("lastRun", System.currentTimeMillis());
-        } catch (JSONException ignored) {
-        }
-        JSONArray arr = all();
-        int i = indexOf(arr, o.optString("id"));
-        if (i >= 0) {
-            try {
-                arr.put(i, o);
-            } catch (JSONException ignored) {
-            }
-            save(arr);
-        }
-        String chat = "new".equals(o.optString("runsIn", "same")) ? "" : o.optString("chat", "");
-        a.runPrompt(o.optString("project", ""), o.optString("prompt"), o.optString("id"), chat);
+        String id = o.optString("id", "");
+        if (id.isEmpty())
+            return;
+        AutomationQueue.add(a, id, System.currentTimeMillis(), false);
+        if (a.running || !a.idle())
+            a.tip("Will run when the current task finishes");
+        a.drainAutomations();
     }
 
     // ------------------------------------------------------------- list page
@@ -188,8 +179,13 @@ final class AutomationsScreen {
         if (next > 0)
             meta += "\nNext run " + new SimpleDateFormat("EEE d MMM, HH:mm", Locale.getDefault()).format(new Date(next));
         long last = o.optLong("lastRun", 0);
-        if (last > 0)
-            meta += (next > 0 ? "  ·  " : "\n") + "Last run " + Artifacts.ago(last);
+        long ended = o.optLong("lastEnded", 0);
+        boolean done = ended > 0 && ended >= last; // lastRun after lastEnded: a run is still going
+        if (last > 0 || ended > 0)
+            meta += (next > 0 ? "  ·  " : "\n") + "Last run " + Artifacts.ago(Math.max(last, ended))
+                    + (done && !o.optString("lastStatus", "").isEmpty() ? "  ·  " + o.optString("lastStatus", "") : "");
+        if (done && !o.optString("lastSummary", "").isEmpty())
+            meta += "\n" + o.optString("lastSummary", "");
         TextView m = a.label(meta, a.sp(13.5f), Ui.MUTED);
         c.addView(m);
         String prompt = o.optString("prompt").trim().replace('\n', ' ');
@@ -204,18 +200,20 @@ final class AutomationsScreen {
         HorizontalScrollView hs = new HorizontalScrollView(a);
         hs.setHorizontalScrollBarEnabled(false);
         LinearLayout actions = a.row();
+        final String id = o.optString("id");
         actions.addView(a.primary("Run now", () -> {
+            JSONObject cur = AutomationStore.find(a, id);
+            if (cur == null) {
+                refresh.run();
+                return;
+            }
             if (page != null)
                 page.dialog.dismiss();
-            run(o);
+            run(cur);
         }));
         a.gap(actions, 8);
         actions.addView(a.chip(enabled ? "Pause" : "Resume", () -> {
-            try {
-                o.put("enabled", !enabled);
-            } catch (JSONException ignored) {
-            }
-            upsert(o);
+            mutate(id, x -> x.put("enabled", !enabled)); // only this field; the rest stays as stored now
             refresh.run();
         }));
         a.gap(actions, 8);
@@ -229,10 +227,16 @@ final class AutomationsScreen {
             }));
             a.gap(actions, 8);
         }
-        actions.addView(a.chip("Edit", () -> edit(o)));
+        actions.addView(a.chip("Edit", () -> {
+            JSONObject cur = AutomationStore.find(a, id);
+            if (cur == null)
+                refresh.run();
+            else
+                edit(cur);
+        }));
         a.gap(actions, 8);
         actions.addView(a.chip("Delete", () -> a.confirm("Delete automation?", o.optString("name"), "Delete", () -> {
-            delete(o.optString("id"));
+            delete(id);
             refresh.run();
         })));
         hs.addView(actions);
@@ -249,7 +253,7 @@ final class AutomationsScreen {
         AutomationsScreen s = new AutomationsScreen(a);
         s.refresh = () -> {
             box.removeAllViews();
-            JSONObject o = AutomationReceiver.find(a, id);
+            JSONObject o = AutomationStore.find(a, id);
             if (o == null) {
                 LinearLayout c = a.card();
                 a.pad(c, 16, 12);
@@ -404,13 +408,30 @@ final class AutomationsScreen {
                 a.tip("Name and prompt are required");
                 return;
             }
-            try {
-                o.put("name", n).put("prompt", p).put("project", project[0]).put("schedule", schedule[0])
-                        .put("time", time[0]).put("day", day[0]).put("runsIn", runs[0]);
-            } catch (JSONException e) {
-                return;
+            if (existing == null) {
+                try {
+                    o.put("name", n).put("prompt", p).put("project", project[0]).put("schedule", schedule[0])
+                            .put("time", time[0]).put("day", day[0]).put("runsIn", runs[0]);
+                } catch (JSONException e) {
+                    return;
+                }
+                upsert(o);
+            } else {
+                // only the fields this editor shows; enabled/lastRun/etc. keep whatever is stored now
+                final boolean dropChat = !o.has("chat") && existing.has("chat");
+                JSONObject cur = mutate(o.optString("id"), x -> {
+                    x.put("name", n).put("prompt", p).put("project", project[0]).put("schedule", schedule[0])
+                            .put("time", time[0]).put("day", day[0]).put("runsIn", runs[0]);
+                    if (dropChat)
+                        x.remove("chat");
+                });
+                if (cur == null) {
+                    a.tip("This automation was deleted");
+                    pg.dialog.dismiss();
+                    refresh.run();
+                    return;
+                }
             }
-            upsert(o);
             a.hideIme();
             pg.dialog.dismiss();
             refresh.run();

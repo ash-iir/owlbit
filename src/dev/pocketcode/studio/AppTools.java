@@ -39,11 +39,14 @@ final class AppTools {
                             + "\"project\":{\"type\":\"string\",\"description\":\"Project to run in (default: current scratch)\"},"
                             + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"Default true: each run reports into this conversation (a new one named after the automation if it was deleted). false: a new conversation each run\"}",
                     "name", "prompt", "schedule"));
-            a.put(tool("automation_list", "List the user's automations with id, schedule and next run.", ""));
+            a.put(tool("automation_list", "List the user's automations with id, schedule, next/last run and where runs go.", ""));
             a.put(tool("automation_update", "Change an automation (any field of automation_create, or enabled).",
                     "\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},"
                             + "\"schedule\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekly\",\"hourly\",\"manual\"]},"
-                            + "\"time\":{\"type\":\"string\"},\"day\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"}",
+                            + "\"time\":{\"type\":\"string\",\"description\":\"HH:MM, 24h\"},\"day\":{\"type\":\"string\",\"description\":\"Weekday, e.g. Monday or Mon\"},"
+                            + "\"project\":{\"type\":\"string\",\"description\":\"Existing project, or empty for Conversations\"},"
+                            + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"true: runs report into its conversation; false: a new conversation each run\"},"
+                            + "\"enabled\":{\"type\":\"boolean\"}",
                     "id"));
             a.put(tool("automation_delete", "Delete an automation by id.", "\"id\":{\"type\":\"string\"}", "id"));
             a.put(tool("projects_list", "List the user's projects and how many chats each has.", ""));
@@ -107,19 +110,27 @@ final class AppTools {
 
     // ------------------------------------------------------------------ automations
     private static JSONArray autos() {
-        return AutomationReceiver.all(app);
+        return AutomationStore.all(app);
     }
 
+    /** Writes back each automation in arr by id through AutomationStore (never rewrites the whole stored list). */
     private static void save(JSONArray arr) {
-        AutomationReceiver.prefs(app).edit().putString(Prefs.AUTOMATIONS, arr.toString()).apply();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null) AutomationStore.put(app, o);
+        }
     }
 
-    private static int day(String d) {
+    /** Weekday name or abbreviation (Mon, Tue, Tues, Thu, Thurs, ...) to Calendar.SUNDAY..SATURDAY; empty = Monday. */
+    private static int day(String d) throws Exception {
         String[] days = {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
-        d = d.trim().toLowerCase(Locale.ROOT);
-        for (int i = 0; i < days.length; i++)
-            if (!d.isEmpty() && days[i].startsWith(d.length() >= 3 ? d.substring(0, 3) : d)) return i + 1;
-        return Calendar.MONDAY;
+        String s = d == null ? "" : d.trim().toLowerCase(Locale.ROOT).replace(".", "");
+        if (s.isEmpty()) return Calendar.MONDAY;
+        if (s.equals("weds")) return Calendar.WEDNESDAY;
+        if (s.length() >= 2) // every 2+ letter prefix of a weekday name is unique (mo, tu, we, th, fr, sa, su)
+            for (int i = 0; i < days.length; i++)
+                if (days[i].startsWith(s)) return i + 1;
+        throw new Exception("day must be a weekday name, e.g. Monday or Mon (got '" + d + "')");
     }
 
     private static String time(String t) throws Exception {
@@ -132,12 +143,16 @@ final class AppTools {
 
     private static String describe(JSONObject o) {
         long next = AutomationReceiver.next(o, System.currentTimeMillis());
+        long last = o.optLong("lastRun", 0);
         return o.optString("id") + "  " + o.optString("name") + "  [" + o.optString("schedule")
                 + ("daily".equals(o.optString("schedule")) || "weekly".equals(o.optString("schedule")) ? " " + o.optString("time") : "")
                 + ("weekly".equals(o.optString("schedule")) ? " day " + o.optInt("day") : "") + "]"
                 + (o.optBoolean("enabled", true) ? "" : " (paused)")
                 + (next > 0 ? "  next: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(next)) : "")
+                + (last > 0 ? "  last: " + new java.text.SimpleDateFormat("EEE yyyy-MM-dd HH:mm", Locale.ROOT).format(new Date(last)) : "  last: never")
                 + "  project: " + (o.optString("project").isEmpty() ? MainActivity.SCRATCH : o.optString("project"))
+                + "  runsIn: " + ("new".equals(o.optString("runsIn", "same")) ? "new conversation each run"
+                        : "same conversation" + (o.optString("chat").isEmpty() ? "" : " (" + o.optString("chat") + ")"))
                 + "\n    prompt: " + o.optString("prompt");
     }
 
@@ -162,9 +177,7 @@ final class AppTools {
             if (o.optString("project").equals(here[0]) || (o.optString("project").isEmpty() && here[0].equals(MainActivity.SCRATCH)))
                 o.put("chat", here[1]);
         }
-        JSONArray arr = autos();
-        arr.put(o);
-        save(arr);
+        AutomationStore.put(app, o);
         AutomationReceiver.schedule(app, o);
         boolean auto = android.os.Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(app);
         return WebAgent.text("Created automation. The chat shows it as a card the user can tap to edit, pause or delete (also under Automations on the Home screen); confirm in one short line, no need to repeat every detail.\n" + describe(o)
@@ -186,36 +199,48 @@ final class AppTools {
     }
 
     private static JSONObject automationUpdate(JSONObject a) throws Exception {
-        JSONArray arr = autos();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o == null || !a.optString("id").equals(o.optString("id"))) continue;
-            if (a.has("name")) o.put("name", a.optString("name"));
-            if (a.has("prompt")) o.put("prompt", a.optString("prompt"));
-            if (a.has("schedule")) o.put("schedule", a.optString("schedule"));
-            if (a.has("time")) o.put("time", time(a.optString("time")));
-            if (a.has("day")) o.put("day", day(a.optString("day")));
-            if (a.has("enabled")) o.put("enabled", a.optBoolean("enabled"));
-            arr.put(i, o);
-            save(arr);
-            AutomationReceiver.schedule(app, o);
-            return WebAgent.text("Updated.\n" + describe(o));
-        }
-        return WebAgent.error("No automation with id " + a.optString("id"));
+        String id = a.optString("id").trim();
+        if (id.isEmpty() || AutomationStore.find(app, id) == null) return WebAgent.error("No automation with id " + id);
+        // validate everything before writing anything
+        final String sch = a.has("schedule") ? a.optString("schedule").trim().toLowerCase(Locale.ROOT) : null;
+        if (sch != null && !Arrays.asList("manual", "hourly", "daily", "weekly").contains(sch))
+            return WebAgent.error("schedule must be daily, weekly, hourly or manual");
+        final String tm = a.has("time") ? time(a.optString("time")) : null;
+        final Integer dy = a.has("day") ? day(a.optString("day")) : null;
+        final String project = a.has("project") ? a.optString("project").trim() : null;
+        if (project != null && !project.isEmpty() && !new File(projects(), project).isDirectory())
+            return WebAgent.error("No project named " + project);
+        final String name = a.has("name") ? a.optString("name").trim() : null;
+        final String prompt = a.has("prompt") ? a.optString("prompt").trim() : null;
+        if ((name != null && name.isEmpty()) || (prompt != null && prompt.isEmpty()))
+            return WebAgent.error("name and prompt cannot be empty");
+        final String runsIn = a.has("sameChat") ? (a.optBoolean("sameChat", true) ? "same" : "new") : null;
+        final Boolean enabled = a.has("enabled") ? a.optBoolean("enabled") : null;
+        JSONObject o = AutomationStore.mutate(app, id, x -> {
+            if (name != null) x.put("name", name);
+            if (prompt != null) x.put("prompt", prompt);
+            if (sch != null) x.put("schedule", sch);
+            if (tm != null) x.put("time", tm);
+            if (dy != null) x.put("day", dy.intValue());
+            if (project != null) {
+                String was = x.optString("project");
+                boolean same = project.equals(was) || (project.isEmpty() && MainActivity.SCRATCH.equals(was))
+                        || (was.isEmpty() && MainActivity.SCRATCH.equals(project));
+                if (!same) x.remove("chat"); // its chat lives in the old project
+                x.put("project", project);
+            }
+            if (runsIn != null) x.put("runsIn", runsIn);
+            if (enabled != null) x.put("enabled", enabled.booleanValue());
+        });
+        if (o == null) return WebAgent.error("No automation with id " + id);
+        AutomationReceiver.schedule(app, o);
+        return WebAgent.text("Updated.\n" + describe(o));
     }
 
     private static JSONObject automationDelete(String id) throws Exception {
-        JSONArray arr = autos(), out = new JSONArray();
-        JSONObject gone = null;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o != null && id.equals(o.optString("id"))) gone = o;
-            else if (o != null) out.put(o);
-        }
-        if (gone == null) return WebAgent.error("No automation with id " + id);
-        gone.put("enabled", false);
-        AutomationReceiver.schedule(app, gone); // cancels its alarm
-        save(out);
+        JSONObject gone = AutomationStore.find(app, id);
+        if (gone == null || !AutomationStore.remove(app, id)) return WebAgent.error("No automation with id " + id);
+        AutomationReceiver.cancel(app, id);
         return WebAgent.text("Deleted " + gone.optString("name"));
     }
 

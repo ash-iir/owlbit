@@ -71,7 +71,10 @@ public final class PocketService extends Service {
     }
     static PendingIntent openIntent(Context c, String project, String chat) {
         Intent open = new Intent(c, MainActivity.class)
-                              .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK)
+                              // singleTask in the manifest already reuses the one window; CLEAR_TOP also drops a
+                              // picker or other screen left above it, so the tap lands on the conversation.
+                              .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK
+                                      | Intent.FLAG_ACTIVITY_CLEAR_TOP)
                               .putExtra("openProject", project)
                               .putExtra("openChat", chat);
         return PendingIntent.getActivity(c, (project + "/" + chat).hashCode(), open,
