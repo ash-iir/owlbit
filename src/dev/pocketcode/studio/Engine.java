@@ -138,9 +138,25 @@ final class Engine {
                     + "and try again.";
         }
     }
+    /** Waits on the user (a question, an approval) that must not count as "no reply". */
+    static final java.util.concurrent.atomic.AtomicInteger HOLDS = new java.util.concurrent.atomic.AtomicInteger();
+    /** Tool calls running right now (from the live feed): a long silent command is work, not a dead run. */
+    final java.util.Set<String> busy = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private void track(String line) {
+        if (line.contains("\"tool_running\"") || line.contains("\"tool_done\""))
+            try {
+                JSONObject e = new JSONObject(line);
+                String id = e.getJSONObject("part").optString("id");
+                if ("tool_done".equals(e.optString("type"))) busy.remove(id);
+                else if (!id.isEmpty()) busy.add(id);
+            } catch (JSONException ignored) {
+            }
+    }
     Watch watch(Process p, int seconds) {
         Watch w = new Watch(seconds);
         w.task = timer.scheduleWithFixedDelay(() -> {
+            if (HOLDS.get() > 0 || !busy.isEmpty())
+                w.last = System.currentTimeMillis();
             if (!w.fired && System.currentTimeMillis() - w.last > seconds * 1000L) {
                 w.fired = true;
                 stop(p);
@@ -530,7 +546,7 @@ final class Engine {
         try {
             Warm w = Prefs.bool("engine.warm", true) ? warm(pb) : null;
             if (w == null) {
-                execute(pb, 300, sink);
+                execute(pb, 600, sink);
                 return;
             }
             // like OpenCode's own app: talk to a server that is already up instead of booting one per message
@@ -545,9 +561,13 @@ final class Engine {
             boolean[] heard = {false};
             String[] sid = {session};
             boolean[] done = {false};
-            java.net.HttpURLConnection[] feed = watch(w, pb.directory(), sid, done, sink);
+            busy.clear();
+            java.net.HttpURLConnection[] feed = watch(w, pb.directory(), sid, done, line -> {
+                track(line);
+                sink.accept(line);
+            });
             try {
-                execute(via, 300, line -> {
+                execute(via, 600, line -> {
                     if (line.startsWith("{")) {
                         heard[0] = true;
                         int i = line.indexOf("\"sessionID\":\"ses_");
@@ -560,12 +580,13 @@ final class Engine {
                 if (heard[0] && w.proc.isAlive()) throw e;
                 // the warm server was gone or broken before anything happened: do this one the old way
                 drop(w);
-                execute(pb, 300, sink);
+                execute(pb, 600, sink);
             } finally {
                 synchronized (done) {
                     done[0] = true;
                     if (feed[0] != null) feed[0].disconnect();
                 }
+                busy.clear();
             }
         } finally {
             approvals = null;
@@ -892,6 +913,7 @@ final class Engine {
                                   .put(rule("read", "allow"))
                                   .put(rule("glob", "allow"))
                                   .put(rule("grep", "allow"))
+                                  .put(rule("question", "allow")) // tappable choices instead of A/B/C text
                                   .put(rule("edit", plan ? "deny" : "allow"))
                                   .put(rule("external_directory", "ask"))
                                   .put(rule("webfetch", "ask"))

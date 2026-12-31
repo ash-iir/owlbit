@@ -2590,9 +2590,76 @@ public final class MainActivity extends Workspace {
         TextView o = (TextView) l[1];
         if (!shown.contentEquals(o.getText()))
             o.setText(shown);
+        signInCard(id, output);
+    }
+    final Map<String, View> codeCards = new HashMap<>();
+    static final java.util.regex.Pattern CODE = java.util.regex.Pattern.compile(
+            "[Cc][Oo][Dd][Ee]\\b[^\\n]{0,40}?\\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5}|[A-Z0-9]{8,10})\\b");
+    static final java.util.regex.Pattern URL = java.util.regex.Pattern.compile("https?://[^\\s'\"<>)]+");
+    /**
+     * A device sign-in (gh, az, npm, gcloud…) prints a one-time code and a page while the command keeps waiting:
+     * show both as a card with Copy and Open, so the user acts and the agent just keeps going when it's done.
+     */
+    void signInCard(String id, String output) {
+        if (codeCards.containsKey(id) || output.length() > 200_000)
+            return;
+        java.util.regex.Matcher m = CODE.matcher(output);
+        String code = null;
+        while (m.find())
+            if (m.group(1).contains("-") || m.group(1).matches(".*\\d.*")) { code = m.group(1); break; }
+        if (code == null)
+            return;
+        String url = null;
+        java.util.regex.Matcher u = URL.matcher(output);
+        while (u.find()) {
+            String c = u.group().replaceAll("[.,;:]+$", "");
+            if (url == null || c.matches("(?i).*(device|login|activate|auth|verif|code).*")) {
+                url = c;
+                if (c.matches("(?i).*(device|login|activate|auth|verif|code).*")) break;
+            }
+        }
+        final String fc = code, fu = url;
+        LinearLayout c = col();
+        c.setBackground(bg(ELEVATED, 16, STRONG_LINE));
+        pad(c, 16, 14);
+        LinearLayout top = row();
+        top.addView(ag("lock", TEXT, 18), lp(22, 22));
+        gap(top, 10);
+        top.addView(label("Sign-in waiting", ts(15), TEXT), weight(0, W));
+        c.addView(top);
+        gap(c, 6);
+        c.addView(label(fu == null ? "Enter this code where the sign-in asks for it. The agent keeps going once it's done."
+                : "Enter this code on the page. The agent keeps going once it's done.", ts(13), muted()));
+        gap(c, 10);
+        TextView big = mono(fc, 22, TEXT);
+        big.setTextIsSelectable(true);
+        big.setLetterSpacing(.12f);
+        pad(big, 14, 10);
+        big.setBackground(bg(CODE_BG, 10, LINE));
+        big.setOnClickListener(v -> { copyText(fc); pulse(v); });
+        c.addView(big, lp(F, W));
+        gap(c, 12);
+        LinearLayout actions = row();
+        spacer(actions);
+        actions.addView(chip("Copy code", () -> copyText(fc)));
+        if (fu != null) {
+            gap(actions, 8);
+            actions.addView(primary("Open page", () -> {
+                copyText(fc);
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fu))); } catch (Exception ignored) {}
+            }));
+        }
+        c.addView(actions, lp(F, W));
+        codeCards.put(id, c);
+        addToStream(c, margin(F, W, 0, 6, 0, 6));
+        scrollDown();
+        alertUser("Sign-in waiting", "Code " + fc + (fu == null ? "" : "  ·  " + fu), true);
     }
     /** The finished call replaces its live row. */
     void doneTool(String id) {
+        View card = codeCards.remove(id);
+        if (card != null && card.getParent() != null)
+            ((ViewGroup) card.getParent()).removeView(card);
         Object[] l = liveTools.remove(id);
         if (l != null && ((View) l[0]).getParent() != null)
             ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
@@ -2602,6 +2669,10 @@ public final class MainActivity extends Workspace {
             if (((View) l[0]).getParent() != null)
                 ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
         liveTools.clear();
+        for (View card : codeCards.values())
+            if (card.getParent() != null)
+                ((ViewGroup) card.getParent()).removeView(card);
+        codeCards.clear();
         ui.removeCallbacks(ticker);
         ticking = false;
     }
@@ -4983,12 +5054,14 @@ public final class MainActivity extends Workspace {
             }
             alertUser("Approval needed", ap.title + "  " + firstLine(details), true);
         });
+        Engine.HOLDS.incrementAndGet(); // the user thinking is not a dead run
         try {
-            return ap.answer.get(280, java.util.concurrent.TimeUnit.SECONDS);
+            return ap.answer.get(ap.form != null ? 1800 : 600, java.util.concurrent.TimeUnit.SECONDS);
         } catch (Exception e) {
             ap.answer.complete(false);
             return false;
         } finally {
+            Engine.HOLDS.decrementAndGet();
             runOnUiThread(() -> {
                 if (approval == ap)
                     approval = null;

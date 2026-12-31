@@ -211,6 +211,21 @@ final class Policy {
         return new JSONObject().put("servers", servers);
     }
 
+    static final String FINISH = "\n# Finish the job\n\n"
+            + "Keep working until the task is really done. Don't end your turn early to ask whether to continue, or to "
+            + "have the user tell you when they finished something: wait for it yourself.\n"
+            + "When a step needs the user to act outside (enter a device code, approve a sign-in, finish an OAuth page): "
+            + "run the login command in the foreground, never in the background or with its output hidden, so its code "
+            + "and link stream live (the app shows them as a card with Copy and Open). If the shell tool takes a "
+            + "timeout, give it a long one (15 minutes). Also put the code and link in a short message. Then keep "
+            + "waiting in the same turn: let the command finish, or poll its status every few seconds (for example "
+            + "`gh auth status`) in loops of about 2 minutes, for up to 15 minutes. As soon as it succeeds, continue "
+            + "the original task right away. Wait for each such step on its own: other work that doesn't depend on it "
+            + "goes on meanwhile. Stop only when the task is done, the user says no, or you're truly blocked; then say "
+            + "exactly what is missing.\n"
+            + "When the user has to choose between options, call the question tool (it shows tappable choices) "
+            + "instead of writing the options as A/B/C text.\n";
+
     /** Writes the instructions file (agent behaviour + artifacts + user rules) and returns it. */
     File instructions(File brain, boolean planOnly) throws Exception {
         if (brain == null)
@@ -226,6 +241,7 @@ final class Policy {
         else
             s.append(text(b, ask, planOnly, Prefs.knowledgeWork(), Prefs.fast()));
         s.append(Toolbox.instructions(a));
+        s.append(FINISH);
         VoiceCall call = VoiceCall.active;
         if (call != null && !call.dictate)
             s.append("\n# Voice call\n\nThe user is talking to you in a live voice call right now. Their messages are "
