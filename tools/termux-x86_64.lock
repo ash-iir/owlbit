@@ -1,0 +1,8 @@
+# Termux x86_64 packages for tools/pack_abi.py: file sha256 (same versions as the ARM64 runtime; opencode only
+# provides the opencode-pty helper, protocol 9 like 2.6.6).
+pool/main/b/bun/bun_1.5.0_x86_64.deb 7af10eb9419d33e2e85712b0ee97c9f91a8bd031fe40f9143409b4d3d5531e12
+pool/main/libc/libc++/libc++_30_x86_64.deb c9bcd9a8067a19c9c0e4893a72d314a2e37d6b67ce8dd05c67b9bbacad044b4f
+pool/main/libi/libicu/libicu_79.1_x86_64.deb 541410d7b425ebde5d4027c86218081925b15dc1e5cffaa45449bdc4b2256251
+pool/main/o/opencode/opencode_2.7.0_x86_64.deb 3a5e063ceca27bfe7e3695fd3691c3bad53a55c12aad7c3daf8363f2ed4a5b7c
+pool/main/p/pcre2/pcre2_10.50_x86_64.deb 8e56597a60a92cd0074d3b55f548bc82032f915bf6b0f96d608a9a90844f0396
+pool/main/r/ripgrep/ripgrep_16.0.0_x86_64.deb b7cdac7b0d739a2d27777b6f33aae0c11c331424f98e99ff3ca3c09c82f5a56d

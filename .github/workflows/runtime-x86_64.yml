@@ -1,0 +1,60 @@
+name: Build x86_64 runtime
+
+# Makes native-x86_64.zip for emulators and Chromebooks: Termux's x86_64 packages, ONNX Runtime, the speech
+# bridge built from tinyasr, and the engine from the ARM64 runtime. Uploads it next to native.zip.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TINYASR_REV: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+  ORT: 1.32.0
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ARM64 runtime (engine)
+        run: |
+          . ./runtime.lock
+          curl -fsSL --retry 3 "$RUNTIME_URL" -o arm64.zip
+          echo "$RUNTIME_SHA256  arm64.zip" | sha256sum -c -
+
+      - name: Termux packages
+        run: |
+          mkdir -p debs
+          grep -v '^#' tools/termux-x86_64.lock | while read -r path sum; do
+            curl -fsSL --retry 3 "https://packages.termux.dev/apt/termux-main/$path" -o "debs/$(basename "$path")"
+            echo "$sum  debs/$(basename "$path")" | sha256sum -c -
+          done
+          for d in debs/*.deb; do dpkg-deb -x "$d" termux; done
+          curl -fsSL --retry 3 "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/$ORT/onnxruntime-android-$ORT.aar" -o ort.aar
+
+      - name: Speech bridge
+        run: |
+          git init -q tinyasr && cd tinyasr
+          git remote add origin https://github.com/dkaraush/tinyasr
+          git sparse-checkout set --no-cone /Cargo.toml /LICENSE /src/ /include/
+          git fetch -q --depth 1 --filter=blob:none origin "$TINYASR_REV" && git checkout -q FETCH_HEAD
+          rustup target add x86_64-linux-android
+          cc="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android29-clang"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$cc" cargo build --release --features c-api --lib --target x86_64-linux-android
+          "$cc" -shared -fPIC -O2 -Iinclude ../native/owlasr/jni.c target/x86_64-linux-android/release/libtinyasr.a \
+            -lm -ldl -llog -Wl,--gc-sections -Wl,-z,max-page-size=16384 -o ../libowlasr.so
+
+      - name: Pack
+        run: |
+          pip install -q pyelftools
+          OPENCODE_PTY_VERSION=2.7.0 python3 tools/pack_abi.py x86_64 arm64.zip termux ort.aar libowlasr.so native-x86_64.zip
+          sha256sum native-x86_64.zip | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./runtime.lock
+          gh release upload "runtime-$RUNTIME_REVISION" native-x86_64.zip -R "$GITHUB_REPOSITORY" --clobber

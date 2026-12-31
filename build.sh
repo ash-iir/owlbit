@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds build/Owlbit.apk.
+# Builds build/Owlbit.apk (ARM64). OWLBIT_ABI=x86_64 builds build/Owlbit-x86_64.apk (emulators, Chromebooks).
 #
 # Needs: JDK 17+, Python 3, curl, unzip, and the Android build tools (aapt2, d8, zipalign, apksigner) on PATH.
 # The native runtime (Bun, the OpenCode engine, ripgrep, ICU, ONNX Runtime, the speech bridge) is downloaded as a
@@ -9,6 +9,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PY=${PYTHON:-python3}
 mkdir -p build/tools build/classes build/dex libs
+abi=${OWLBIT_ABI:-arm64-v8a}
+case "$abi" in
+    arm64-v8a) runtime=build/native.zip; apk=build/Owlbit.apk ;;
+    x86_64) runtime=build/native-x86_64.zip; apk=build/Owlbit-x86_64.apk ;;
+    *) echo "Unsupported ABI: $abi" >&2; exit 1 ;;
+esac
 
 sdk="$PWD/build/tools/android.jar"
 if ! test -s "$sdk"; then
@@ -32,7 +38,7 @@ if ! test -s "libs/onnxruntime-android-$ort.jar"; then
 fi
 
 # Native runtime
-if test -n "${PREFIX:-}" && test -d "$PREFIX/lib/opencode"; then
+if test "$abi" = arm64-v8a && test -n "${PREFIX:-}" && test -d "$PREFIX/lib/opencode"; then
     if ! test -f build/assets/revision.txt || test tools/pack.py -nt build/assets/revision.txt; then
         $PY tools/pack.py
     fi
@@ -46,11 +52,13 @@ with zipfile.ZipFile('build/native.zip','w',zipfile.ZIP_DEFLATED,compresslevel=4
             if f.is_file(): z.write(f,f.relative_to('build'),zipfile.ZIP_STORED if f.suffix=='.zip' else zipfile.ZIP_DEFLATED)
 PY
     fi
-elif ! test -f build/native.zip; then
+elif ! test -f "$runtime"; then
     . ./runtime.lock
-    curl -fsSL --retry 3 "$RUNTIME_URL" -o build/native.zip.part
-    echo "$RUNTIME_SHA256  build/native.zip.part" | sha256sum -c -
-    mv build/native.zip.part build/native.zip
+    url=$RUNTIME_URL sum=$RUNTIME_SHA256
+    if test "$abi" = x86_64; then url=$RUNTIME_X86_64_URL sum=$RUNTIME_X86_64_SHA256; fi
+    curl -fsSL --retry 3 "$url" -o "$runtime.part"
+    echo "$sum  $runtime.part" | sha256sum -c -
+    mv "$runtime.part" "$runtime"
 fi
 
 # Signing key: $OWLBIT_KEYSTORE / $OWLBIT_KEYSTORE_PASSWORD_FILE, else a local key created on first build.
@@ -75,7 +83,7 @@ aapt2 link -I "$sdk" --manifest build/AndroidManifest.xml -o build/base.apk buil
 jars=$(for j in libs/*.jar; do printf ':%s' "$PWD/$j"; done)
 javac -encoding UTF-8 --release 8 -Xlint:-options -classpath "$sdk$jars" -d build/classes $(find src -name '*.java')
 d8 --min-api 29 --lib "$sdk" --output build/dex $(find build/classes -name '*.class') libs/*.jar
-cp build/native.zip build/unsigned.apk
+cp "$runtime" build/unsigned.apk
 $PY - <<'PY'
 import os, zipfile
 with zipfile.ZipFile('build/unsigned.apk','a') as z, zipfile.ZipFile('build/base.apk') as base:
@@ -86,7 +94,7 @@ with zipfile.ZipFile('build/unsigned.apk','a') as z, zipfile.ZipFile('build/base
         if 'assets/licenses/'+f not in have: z.write('licenses/'+f,'assets/licenses/'+f,zipfile.ZIP_DEFLATED)
 PY
 zipalign -f -p 4 build/unsigned.apk build/aligned.apk
-apksigner sign --ks "$key" --ks-pass "file:$password" --ks-key-alias "$alias" --out build/Owlbit.apk build/aligned.apk
-apksigner verify build/Owlbit.apk
-rm -f build/unsigned.apk build/aligned.apk build/Owlbit.apk.idsig
-ls -lh build/Owlbit.apk
+apksigner sign --ks "$key" --ks-pass "file:$password" --ks-key-alias "$alias" --out "$apk" build/aligned.apk
+apksigner verify "$apk"
+rm -f build/unsigned.apk build/aligned.apk "$apk.idsig"
+ls -lh "$apk"
