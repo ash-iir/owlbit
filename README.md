@@ -8,6 +8,8 @@
   <a href="https://github.com/ash-iir/owlbit/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ash-iir/owlbit/build.yml?branch=main&style=for-the-badge&label=build" alt="Build status"></a>
   &nbsp;
   <img src="https://img.shields.io/badge/Android-10%2B%20·%20ARM64%20·%20x86__64-3B82F6?style=for-the-badge" alt="Android 10+, ARM64 and x86_64">
+  &nbsp;
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-A855F7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
 <p align="center">
@@ -141,5 +143,7 @@ Owlbit is an independent project. It's built on [OpenCode](https://opencode.ai),
 [ripgrep](https://github.com/BurntSushi/ripgrep), ICU, [ONNX Runtime](https://onnxruntime.ai) and
 [tinyasr](https://github.com/dkaraush/tinyasr), with [Lucide](https://lucide.dev) icons and the Google Sans Flex font.
 Their licenses are in [`licenses/`](licenses) and in the app under Settings › Open source notices.
+
+Owlbit itself is released under the [MIT License](LICENSE).
 
 <p align="center"><br><img src=".github/assets/logo.svg" width="56" alt="Owlbit"></p>
