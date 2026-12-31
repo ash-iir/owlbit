@@ -3033,6 +3033,14 @@ public final class MainActivity extends Workspace {
         LinearLayout.LayoutParams p = margin(me ? W : F, W, me ? 48 : 0, me ? 14 : 4, 0, me ? 12 : 8);
         p.gravity = me ? Gravity.END : Gravity.START;
         addToStream(box, p);
+        if (error && !text.trim().isEmpty()) {
+            LinearLayout acts = row();
+            TextView report = chip("Report", () -> {});
+            press(report, CONTROL, 16, 0, () -> reportError(text, report));
+            report.setContentDescription("Send this error with logs to GitHub");
+            acts.addView(report);
+            addToStream(acts, margin(W, W, 0, 0, 0, 10));
+        }
         if (me) {
             // Your own messages: small time, then Copy / Retry / Edit / Branch; long-press adds Delete.
             int idx = msgIndex;
@@ -5243,6 +5251,11 @@ public final class MainActivity extends Workspace {
      * agent's reason and Done. Completes with the page the user finished on, or null when they close it.
      */
     java.util.concurrent.CompletableFuture<String> handoffPage(String url, String reason) {
+        return handoffPage(url, reason, null);
+    }
+    /** onPage sees every page the user reaches; when it answers true the page is done (its url completes the future). */
+    java.util.concurrent.CompletableFuture<String> handoffPage(String url, String reason,
+            java.util.function.BiPredicate<android.webkit.WebView, String> onPage) {
         java.util.concurrent.CompletableFuture<String> done = new java.util.concurrent.CompletableFuture<>();
         runOnUiThread(() -> {
             try {
@@ -5318,6 +5331,22 @@ public final class MainActivity extends Workspace {
                         Uri p = Uri.parse(u);
                         where.setText(p.getHost() == null ? u : p.getHost());
                     }
+                    @Override
+                    public void onPageFinished(android.webkit.WebView v, String u) {
+                        seen(v, u);
+                    }
+                    @Override
+                    public void doUpdateVisitedHistory(android.webkit.WebView v, String u, boolean reload) {
+                        seen(v, u); // single-page sites (GitHub) change pages without a new load
+                    }
+                    void seen(android.webkit.WebView v, String u) {
+                        if (onPage == null || done.isDone() || u == null) return;
+                        if (onPage.test(v, u)) {
+                            android.webkit.CookieManager.getInstance().flush();
+                            done.complete(u);
+                            v.postDelayed(d::dismiss, 900);
+                        }
+                    }
                 });
                 web.setWebChromeClient(new android.webkit.WebChromeClient() {
                     @Override
@@ -5358,12 +5387,45 @@ public final class MainActivity extends Workspace {
                 web.loadUrl(url);
                 d.show();
                 enter(bar, 0, -6, 260);
-                alertUser("Your turn in the browser", reason.isEmpty() ? Uri.parse(url).getHost() : reason, true);
+                if (onPage == null)
+                    alertUser("Your turn in the browser", reason.isEmpty() ? Uri.parse(url).getHost() : reason, true);
             } catch (Exception e) {
                 done.complete(null);
             }
         });
         return done;
+    }
+    /** Sends a failed request's error and logs to Owlbit's GitHub issues from the in-app browser (signed in once). */
+    void reportError(String error, TextView chip) {
+        if (chip.getTag() != null) return;
+        chip.setTag("busy");
+        chip.setText("Preparing…");
+        String model = settings.provider + "/" + settings.model;
+        new Thread(() -> {
+            String title = Reporter.title(error), body = Reporter.body(this, error, model);
+            String js = Reporter.fillScript(title, body);
+            runOnUiThread(() -> {
+                chip.setText("Report");
+                handoffPage(Reporter.url(error), "Sign in to GitHub once; the report sends itself", (web, u) -> {
+                    Uri p = Uri.parse(u);
+                    String path = p.getPath() == null ? "" : p.getPath();
+                    if (!"github.com".equals(p.getHost())) return false;
+                    if (path.matches("/" + Reporter.REPO + "/issues/\\d+/?")) return true;
+                    if (path.startsWith("/" + Reporter.REPO + "/issues/new")) web.evaluateJavascript(js, null);
+                    return false;
+                }).thenAccept(u -> runOnUiThread(() -> {
+                    Matcher m = u == null ? null : Pattern.compile("/issues/(\\d+)").matcher(u);
+                    if (m != null && m.find()) {
+                        chip.setText("Reported #" + m.group(1));
+                        chip.setTag("done");
+                        String link = u;
+                        press(chip, CONTROL, 16, 0, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(link))));
+                    } else {
+                        chip.setTag(null);
+                    }
+                }));
+            });
+        }, "owl-report").start();
     }
     /** Selection mark drawn like the app's radio sheet (circle) or checkbox (rounded square with a tick). */
     View selMark(boolean multi, boolean[] on) {
