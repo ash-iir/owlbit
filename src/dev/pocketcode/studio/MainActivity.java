@@ -2343,52 +2343,93 @@ public final class MainActivity extends Workspace {
             String preset = Prefs.presetLabel(policy.preset());
             r.addView(envChip(preset.equals("Yolo") ? "rocket_launch" : preset.equals("Auto") ? "auto_awesome" : "shield",
                     preset, NAV, this::presetSheet));
-            if (coSticky) {
-                gap(r, 14);
-                r.addView(coChip());
-            }
         }
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        hs.addView(r);
-        LinearLayout wrap = row();
         if (home) {
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(r);
+            LinearLayout wrap = row();
             wrap.addView(hs, lp(F, W));
             chipRowView = wrap;
             chipRowHome = true;
             return wrap;
         }
-        wrap.addView(hs, weight(0, W));
+        // Conversation: mode, preset and the context ring always fit the width (narrow phone, large font): the chips'
+        // labels shorten with an ellipsis instead of the row running off screen.
+        FitRow wrap = new FitRow();
+        while (r.getChildCount() > 0) {
+            View v = r.getChildAt(0);
+            ViewGroup.LayoutParams vl = v.getLayoutParams();
+            r.removeViewAt(0);
+            wrap.addView(v, vl);
+        }
+        wrap.addView(new View(this), weight(0, 1));
         wrap.addView(contextChip(), lp(W, 32));
         chipRowView = wrap;
         chipRowHome = false;
         return wrap;
     }
-    /** "Co mode ×" chip: every message in this conversation goes to the Co mode team; tap to turn it off. */
-    View coChip() {
-        LinearLayout c = row();
-        pad(c, 10, 0);
-        c.setBackground(bg(CONTROL, 16, STRONG_LINE));
-        c.addView(logo(14), lp(16, 30));
-        gap(c, 6);
-        c.addView(label("Co mode", ts(13.5f), TEXT), lp(W, W));
-        gap(c, 6);
-        c.addView(ag("right", MUTED, 13), lp(14, 30));
-        // Tap opens the live Co mode view of this conversation's latest run. Turning Co mode off lives in the
-        // conversation menu (⋮ / long-press) so a tap never ends the team by accident.
-        press(c, CONTROL, 16, STRONG_LINE, this::openLatestCo);
-        return c;
-    }
-    /** Opens the newest Co mode run of the current conversation (live if still running). */
-    void openLatestCo() {
-        for (int i = messages.length() - 1; i >= 0; i--) {
-            JSONObject m = messages.optJSONObject(i);
-            if (m != null && "co".equals(m.optString("role")) && !m.optString("text").isEmpty()) {
-                openCo(m.optString("text"));
-                return;
-            }
+    /**
+     * A row of chips that never overflows: when its children are wider than the row, the labels of its chips (the
+     * TextViews inside its LinearLayout children, not the context ring) are capped to the same width, widest first,
+     * down to nothing, so icons, chevrons and the ring stay whole. Setters run only when a cap changes (no layout loop).
+     */
+    final class FitRow extends LinearLayout {
+        FitRow() {
+            super(MainActivity.this);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
         }
-        tip("No Co mode run in this conversation yet");
+        @Override
+        protected void onMeasure(int ws, int hs) {
+            if (MeasureSpec.getMode(ws) != MeasureSpec.UNSPECIFIED) {
+                List<TextView> labels = new ArrayList<>();
+                int need = getPaddingLeft() + getPaddingRight();
+                for (int i = 0; i < getChildCount(); i++) {
+                    View c = getChildAt(i);
+                    if (c.getVisibility() == GONE)
+                        continue;
+                    LayoutParams l = (LayoutParams) c.getLayoutParams();
+                    c.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+                            getChildMeasureSpec(hs, getPaddingTop() + getPaddingBottom(), l.height));
+                    need += (l.weight > 0 ? 0 : c.getMeasuredWidth()) + l.leftMargin + l.rightMargin;
+                    if (c instanceof ContextChip || !(c instanceof ViewGroup))
+                        continue;
+                    ViewGroup g = (ViewGroup) c;
+                    for (int j = 0; j < g.getChildCount(); j++)
+                        if (g.getChildAt(j) instanceof TextView && !(g.getChildAt(j) instanceof EditText)) {
+                            TextView t = (TextView) g.getChildAt(j);
+                            need += natural(t) - t.getMeasuredWidth(); // as if no cap were set
+                            labels.add(t);
+                        }
+                }
+                int over = need - MeasureSpec.getSize(ws);
+                int cap = Integer.MAX_VALUE;
+                if (over > 0 && !labels.isEmpty()) {
+                    int lo = 0, hi = 0;
+                    for (TextView t : labels) hi = Math.max(hi, natural(t));
+                    while (lo < hi) { // the largest cap that removes at least `over` pixels
+                        int mid = (lo + hi + 1) / 2, cut = 0;
+                        for (TextView t : labels) cut += Math.max(0, natural(t) - mid);
+                        if (cut >= over)
+                            lo = mid;
+                        else
+                            hi = mid - 1;
+                    }
+                    cap = lo;
+                }
+                for (TextView t : labels)
+                    if (t.getMaxWidth() != cap) {
+                        t.setEllipsize(TextUtils.TruncateAt.END);
+                        t.setMaxWidth(cap);
+                    }
+            }
+            super.onMeasure(ws, hs);
+        }
+        int natural(TextView t) {
+            return (int) Math.ceil(t.getPaint().measureText(t.getText().toString())) + t.getCompoundPaddingLeft()
+                    + t.getCompoundPaddingRight();
+        }
     }
     void coOff() {
         coSticky = false;
@@ -2965,7 +3006,7 @@ public final class MainActivity extends Workspace {
     String chatTitle = "";
     /** Id of the automation whose run this conversation is ("" for a normal chat). */
     String chatAutomation = "";
-    /** Co mode stays on for a conversation once /co was used in it (composer chip turns it off). */
+    /** Co mode stays on for a conversation once /co was used in it (the conversation menu turns it off). */
     boolean coSticky;
     /** A message sent while the engine was still starting; submitted once it is online. */
     String pendingSubmit;
@@ -3191,8 +3232,6 @@ public final class MainActivity extends Workspace {
             chips.addView(cm);
             bottom.addView(chips, margin(W, W, 14, 0, 0, 6));
         }
-        coSlot = col();
-        bottom.addView(coSlot, margin(F, W, 4, 0, 4, 6));
         subSlot = col();
         bottom.addView(subSlot, margin(F, W, 4, 0, 4, 0));
         fillSubSlot();
@@ -3201,42 +3240,25 @@ public final class MainActivity extends Workspace {
             bottom.addView(eb, margin(F, 36, 4, 0, 4, 6));
             enter(eb, 0, 6, 180);
         }
-        fillCoSlot();
         bottom.addView(chipRow(false), margin(F, W, 7, 0, 7, 2));
         bottom.addView(composerCard(false), lp(F, W));
         body.addView(bottom, margin(F, W, 3, 2, 3, 6));
         scrollDown();
     }
     // ------------------------------------------------------------------ CO MODE (/co; /hive and /swarm are aliases)
-    LinearLayout coSlot;
     String lastRunProject = "", lastRunChat = "";
     CoMode coFor(String dirName) {
         CoMode co = CoMode.current;
         return co != null && co.dir.getName().equals(dirName) ? co : null;
     }
-    void fillCoSlot() {
-        if (coSlot == null)
-            return;
-        coSlot.removeAllViews();
-        CoMode co = CoMode.current;
-        coRows = co != null && co.live && tab == AGENT ? 1 : 0;
-        if (co == null || !co.live || project == null || !co.chatKey.equals(key(project.root.getName(), chatName)))
-            return;
-        coSlot.addView(co.statusRow(), lp(F, W));
-    }
-    int coRows = -1;
     void onCoChanged() {
         CoMode co = CoMode.current;
         if (co == null)
             return;
-        // The status row refreshes itself; rebuild the slot only when Co mode starts or ends.
-        int want = co.live && tab == AGENT ? 1 : 0;
-        if (want != coRows)
-            fillCoSlot();
         ChatRun r = runs.get(co.chatKey);
         if (co.live && r != null) {
             if (shown(r))
-                hideThinking(); // the Co status row above the composer shows the live state
+                hideThinking(); // the live Co card in the conversation shows the team's state (one place, not three)
             String retry = co.retryLine();
             r.title = "Co mode · " + co.title;
             r.status = retry.isEmpty() ? co.summary() : retry;
@@ -3528,7 +3550,7 @@ public final class MainActivity extends Workspace {
         }
         if (earlier.length() > 0)
             task = "Earlier in this conversation (context only):\n\n" + CoMode.clip(earlier.toString().trim(), 6000)
-                    + "\n\nNew request from the user:\n" + goal;
+                    + "\n\n" + CoMode.NEW_REQUEST + goal;
         CoMode co = cont != null ? cont : new CoMode(this, dir, project.stage, task, runKey, runProject, runChat);
         markRun("co", runProject, runChat, dir.getName(), task, false, "");
         runCo(co, runProject, runChat, false);
@@ -5888,7 +5910,7 @@ public final class MainActivity extends Workspace {
         CoMode liveCo = CoMode.current;
         if (liveCo != null && liveCo.live && running && project != null
                 && liveCo.chatKey.equals(key(project.root.getName(), chatName))) {
-            hideThinking(); // the Co status row above the composer shows the live state
+            hideThinking(); // the live Co card in the conversation shows the team's state
             return;
         }
         if (thinking == null) {
@@ -6038,7 +6060,7 @@ public final class MainActivity extends Workspace {
         gap(bar, 4);
         LinearLayout model = row();
         pad(model, 6, 0);
-        model.addView(logo(14), lp(16, 16)); // OpenCode round O, same as the Co chip
+        model.addView(logo(14), lp(16, 16)); // OpenCode round O, same as the Co card
         gap(model, 6);
         TextView name = label(modelName(), ts(14.5f), TEXT);
         oneLine(name);
@@ -6865,11 +6887,17 @@ public final class MainActivity extends Workspace {
         return b.toString().replaceAll("\n{3,}", "\n\n").trim();
     }
     boolean steerNow(String text) {
-        if (text.isEmpty() || text.startsWith("/") || project == null || shownRun == null)
+        if (text.isEmpty() || project == null || shownRun == null)
             return false;
         ChatRun r = shownRun;
         CoMode co = CoMode.current;
-        if (co != null && co.live && co.chatKey.equals(r.key)) {
+        boolean team = co != null && co.live && co.chatKey.equals(r.key);
+        String typed = text, cmd = team ? coCommand(text) : null;
+        if (cmd != null) // "/co …" while this chat's team works: the same team takes it now, not a new run later
+            text = text.substring(cmd.length()).trim();
+        if (text.isEmpty() || text.startsWith("/"))
+            return false;
+        if (team) {
             // a live team: the coordinator (this conversation's agent) takes every message at once, awake or asleep
             if (!co.userMessage(text))
                 return false;
@@ -6877,7 +6905,7 @@ public final class MainActivity extends Workspace {
                 || !r.engine.steer(text))
             return false;
         mentions.clear();
-        append("user", shownText(text));
+        append("user", shownText(typed));
         saveChat();
         render();
         return true;

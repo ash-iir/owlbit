@@ -324,6 +324,21 @@ final class Preview {
         return b.toString().trim();
     }
 
+    /** One line per link a conversation ({@link Services#chatOf}) shares right now, for Co mode's team state. */
+    static synchronized List<String> linksOf(String chat) {
+        List<String> out = new ArrayList<>();
+        if (server == null || server.isClosed() || chat == null)
+            return out;
+        long now = System.currentTimeMillis();
+        for (Share x : SHARES.values()) {
+            if (!x.chat.equals(chat) || x.until > 0 && now > x.until)
+                continue;
+            out.add(link(x) + "  " + x.rel + "  shared " + clock(x.since)
+                    + (x.until > 0 ? ", until " + clock(x.until) : "") + (x.path.exists() ? "" : " (missing now)"));
+        }
+        return out;
+    }
+
     private static String type(String n) {
         n = n.toLowerCase(Locale.ROOT);
         if (n.endsWith(".html") || n.endsWith(".htm")) return "text/html; charset=utf-8";

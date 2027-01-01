@@ -40,6 +40,8 @@ final class CoMode implements CoView.Source {
             + "those and report to `@verifier` again. Mention `@coordinator` only for the final result, a blocker, a "
             + "decision, or when nobody else acts next. `@all` is for shared rules or interfaces, never for status. No "
             + "greetings, no acknowledgements; post results, not progress.\n"
+            + "- Whatever you hand the user (a preview or service link, a file path, an answer) goes into your report "
+            + "with the result, so the coordinator and the user find it on the board.\n"
             + "- Helpers: for a big part you own you may add helpers with `owlbit_swarm_add` (`as` = your name); they report "
             + "to you and you stay responsible for integrating their work. You can switch or remove only the helpers you "
             + "added; remove them before you post [done].\n"
@@ -113,8 +115,9 @@ final class CoMode implements CoView.Source {
             + "sentences), at most 5 short bullets, one line naming changed files. Evidence stays on the board. Use the "
             + "user's language and Markdown.\n"
             + "- Woken with nothing to tell the user yet: reply exactly NOOP (not shown).\n"
-            + "- The user can write to you at any time: always answer them in your reply, and hand new or changed work to "
-            + "the right member on the board instead of doing it yourself.\n"
+            + "- The user can write to you at any time; their message comes with the team's state right now. Check it "
+            + "before you act, always answer them in your reply, and hand new or changed work to the right member on the "
+            + "board instead of doing it yourself. Never redo what a member already did or is doing.\n"
             + "- Your replies go to the chat, never to the board; only owlbit_swarm_post posts.\n";
 
     static final String COORD_WAKE = "(You lead this Co mode team: judge the posts, move the work with owlbit_swarm_post "
@@ -1359,10 +1362,108 @@ final class CoMode implements CoView.Source {
         changed();
         return true;
     }
-    static String userPrompt(String t) {
-        return "Message from the user (in this conversation, not on the board):\n" + t + "\n\nAnswer the user in your "
-                + "reply (it is shown in the chat; never NOOP for this). If it changes or adds work, post the instructions "
-                + "to the workers concerned with owlbit_swarm_post, or add/remove/switch workers.";
+    /**
+     * What the coordinator gets with every message the user writes during a run (in its running turn or its next one):
+     * the message(s), the team's state right now ({@link #digest()}) and how to treat a user message while members
+     * work. Without the state the coordinator answered from memory and redid work a member had already done or was
+     * doing; without the last rule it took a short "ok" as a request to start over.
+     */
+    String userPrompt(List<String> msgs) {
+        StringBuilder b = new StringBuilder(msgs.size() == 1 ? "Message from the user" : "Messages from the user");
+        b.append(" (in this conversation, not on the board):\n");
+        for (String t : msgs) b.append(msgs.size() == 1 ? "" : "- ").append(t).append('\n');
+        b.append('\n').append(digest()).append('\n').append(USER_RULES);
+        return b.toString();
+    }
+    String userPrompt(String t) {
+        return userPrompt(Collections.singletonList(t));
+    }
+    static final String USER_RULES = "How to handle it:\n"
+            + "- Read the team state above first (owlbit_swarm_board for full posts). Answer the user in your reply (it is "
+            + "shown in the chat; never NOOP for this).\n"
+            + "- If a member already did what the message is about, or is doing it right now, do not do it again and do "
+            + "not start it again: tell the user what that member did or is doing (its post number, link or result) and "
+            + "let it finish.\n"
+            + "- You coordinate; members do the work. Never do a member's work yourself (no commands, edits, builds, "
+            + "opening or sharing previews). New or changed work goes to the member who owns it with owlbit_swarm_post, "
+            + "or to a member you add.\n"
+            + "- A short acknowledgement or approval with no new request means the user accepts the current result: do "
+            + "not repeat or restart anything. Tell members still working on the accepted part that it is settled, close "
+            + "the request when nothing is left (post `[done] <summary>` with done=true) and reply in one short line.\n"
+            + "- Only a message that asks for something new or different becomes new work for the team.\n";
+
+    /**
+     * The team's state right now, for the coordinator: the current request, each member's live step or state, what it
+     * was last asked and its latest report, and the links this conversation shares (owlbit_preview).
+     */
+    String digest() {
+        StringBuilder b = new StringBuilder("Team state now (");
+        b.append(new java.text.SimpleDateFormat("HH:mm", Locale.US).format(new Date())).append("):\n");
+        long now = System.currentTimeMillis();
+        synchronized (lock) {
+            int curStart = tasks.isEmpty() ? 0 : Math.max(0, tasks.get(tasks.size() - 1).optInt("startedPost", 1) - 1);
+            b.append("- Current request").append(tasks.size() > 1 ? " (request " + tasks.size() + ")" : "").append(": ")
+                    .append(clip(oneLineText(task.contains(NEW_REQUEST)
+                            ? task.substring(task.lastIndexOf(NEW_REQUEST) + NEW_REQUEST.length()) : task), 300))
+                    .append(posts.size() > curStart ? " · posts #" + (curStart + 1) + "–#" + posts.size() : " · no posts yet")
+                    .append('\n');
+            for (Member m : members) {
+                if (m.role.equals("monitor") || m.killed)
+                    continue;
+                boolean coord = m.role.equals("coordinator");
+                b.append("- ").append(coord ? "you (@coordinator)" : "@" + m.name).append(": ");
+                if (m.turnStart > 0)
+                    b.append("WORKING NOW").append(m.activity.isEmpty() || m.activity.equals("Thinking") ? ""
+                            : " — " + clip(oneLineText(stripMentions(m.activity)), 120))
+                            .append(" (").append(MainActivity.duration(now - m.turnStart)).append(")");
+                else if (m.queued)
+                    b.append("about to start a turn");
+                else
+                    b.append(stateWord(m));
+                if (!coord) {
+                    Post asked = null, report = null;
+                    for (int i = posts.size() - 1; i >= 0 && (asked == null || report == null); i--) {
+                        Post p = posts.get(i);
+                        if (report == null && p.from.equals(m.name))
+                            report = p;
+                        if (asked == null && !p.from.equals(m.name) && addressed(p, m))
+                            asked = p;
+                    }
+                    if (asked != null && (report == null || asked.n > report.n))
+                        b.append("; asked in #").append(asked.n).append(" by @").append(asked.from).append(": ")
+                                .append(clip(oneLineText(stripMentions(asked.text)), 140)).append(" — no report since");
+                    if (report != null)
+                        b.append("; latest report #").append(report.n).append(report.n <= curStart ? " (earlier request)" : "")
+                                .append(": ").append(clip(oneLineText(stripMentions(report.text)), 300));
+                } else if (m.lastPost > 0)
+                    b.append("; your latest post #").append(m.lastPost);
+                b.append('\n');
+            }
+            if (donePost > 0)
+                b.append("- The request was closed in #").append(donePost).append(".\n");
+        }
+        List<String> links = Preview.linksOf(Services.chatOf(dir, cwd));
+        if (!links.isEmpty()) {
+            b.append("- Links shared in this conversation:\n");
+            for (String l : links) b.append("  ").append(l).append('\n');
+        }
+        return b.toString();
+    }
+    /** The heading MainActivity.startCo puts before the request when it adds earlier conversation as context. */
+    static final String NEW_REQUEST = "New request from the user:\n";
+    /** The post names this member itself (or its group), not only @all. */
+    static boolean addressed(Post p, Member x) {
+        for (String t : p.to) {
+            if (t.equals(x.name))
+                return true;
+            int dash = x.name.lastIndexOf('-');
+            if (dash > 0 && x.name.substring(0, dash).equals(t) && x.name.substring(dash + 1).matches("\\d+"))
+                return true;
+        }
+        return false;
+    }
+    static String oneLineText(String s) {
+        return s == null ? "" : s.trim().replaceAll("\\s*\n+\\s*", " / ");
     }
     /** A message from the user to one member only (its conversation in the live view), never posted on the board. */
     void direct(String name, String text) {
@@ -1565,17 +1666,21 @@ final class CoMode implements CoView.Source {
                 b.append(COORD_RULES).append("\nTask from the user:\n").append(task).append("\n\nSet up the team now: ")
                         .append("owlbit_swarm_start, then owlbit_swarm_add for each worker (and the verifier when files ")
                         .append("will change), then reply to the user listing the workers.");
-                if (!user.isEmpty() && !(user.size() == 1 && user.get(0).equals(task)))
-                    for (String u : user)
-                        if (!u.equals(task))
-                            b.append("\n\n").append(userPrompt(u));
+                List<String> more = new ArrayList<>();
+                for (String u : user)
+                    if (!u.equals(task))
+                        more.add(u);
+                if (!more.isEmpty())
+                    b.append("\n\n").append(userPrompt(more));
             } else {
                 if (!m.nudge.isEmpty())
                     b.append(m.nudge).append("\n\n");
-                for (String u : user) b.append(userPrompt(u)).append("\n\n");
                 if (m.readUpTo < upTo)
                     b.append("New posts on the board since your last look:\n\n").append(fresh).append('\n');
-                b.append(roster(false)).append('\n').append(user.isEmpty() ? COORD_WAKE : COORD_RULES);
+                if (user.isEmpty())
+                    b.append(roster(false)).append('\n').append(COORD_WAKE);
+                else // the user's words last, with the team's state and how to treat them (the rules come first)
+                    b.append(COORD_RULES).append('\n').append(userPrompt(user));
             }
         } else if (!m.started) {
             b.append("You are @").append(m.name).append(" (").append(m.role.equals("verifier") ? "verifier" : "worker")
@@ -2234,11 +2339,6 @@ final class CoMode implements CoView.Source {
             for (Runnable r : new ArrayList<>(listeners)) r.run();
         }, 150);
     }
-    Post lastPost() {
-        synchronized (lock) {
-            return posts.isEmpty() ? null : posts.get(posts.size() - 1);
-        }
-    }
     String elapsed() {
         return MainActivity.duration((ended > 0 ? ended : System.currentTimeMillis()) - started);
     }
@@ -2365,7 +2465,7 @@ final class CoMode implements CoView.Source {
         card.addView(sub, a.margin(Ui.F, Ui.W, 28, 2, 0, 0));
         LinearLayout rows = a.col();
         card.addView(rows, a.margin(Ui.F, Ui.W, 28, 8, 0, 0));
-        TextView open = a.label("Open the live view  \u203a", a.ts(13.5f), Ui.LINK);
+        TextView open = a.label("Open Co mode  \u203a", a.ts(13.5f), Ui.LINK);
         card.addView(open, a.margin(Ui.W, Ui.W, 28, 8, 0, 0));
         int[] sig = {-1};
         Runnable refresh = () -> {
@@ -2417,54 +2517,5 @@ final class CoMode implements CoView.Source {
         });
         a.press(card, 0, 14, 0, () -> CoView.open(a, this));
         return card;
-    }
-
-    /** Live status row above the composer while the team works: title, latest post and who wrote it, post count. */
-    View statusRow() {
-        LinearLayout box = a.row();
-        box.setBackground(a.bg(0xff101014, 14, Ui.LINE));
-        box.setPadding(a.dp(12), 0, a.dp(12), 0);
-        box.setMinimumHeight(a.dp(38));
-        box.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        Dot d = new Dot(a, Ui.BLUE, true);
-        box.addView(d, a.lp(14, 14));
-        a.gap(box, 8);
-        TextView t = a.label("Co mode", a.ts(13.5f), Ui.TEXT);
-        a.oneLine(t);
-        box.addView(t);
-        a.gap(box, 6);
-        TextView sub = a.label("", a.ts(12.5f), Ui.MUTED);
-        a.oneLine(sub);
-        box.addView(sub, a.weight(0, Ui.W));
-        a.gap(box, 8);
-        box.addView(a.label("Open", a.ts(13), Ui.LINK));
-        Runnable refresh = () -> {
-            t.setText(clip(title, 24));
-            d.set(working() > 0 ? Ui.BLUE : Ui.MUTED, working() > 0);
-            Member busy = null;
-            for (Member m : snapshot())
-                if (m.turnStart > 0 && !m.role.equals("monitor"))
-                    busy = m;
-            Post last = lastPost();
-            String line;
-            if (busy != null && !busy.activity.isEmpty())
-                line = "@" + busy.name + " " + firstLine(stripMentions(busy.activity));
-            else if (last != null)
-                line = "#" + last.n + " @" + last.from + " " + firstLine(stripMentions(last.text));
-            else
-                line = summary();
-            sub.setText(line);
-        };
-        refresh.run();
-        box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            public void onViewAttachedToWindow(View v) {
-                listeners.add(refresh);
-            }
-            public void onViewDetachedFromWindow(View v) {
-                listeners.remove(refresh);
-            }
-        });
-        a.press(box, 0, 14, 0, () -> CoView.open(a, this));
-        return box;
     }
 }
