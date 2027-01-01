@@ -12,6 +12,8 @@ import org.json.*;
  */
 final class AppTools {
     static Context app;
+    /** The scope of the tool call being served (Services.scope): whose services and shared links it sees. */
+    static final ThreadLocal<String> SCOPE = new ThreadLocal<>();
 
     private static File projects() {
         return new File(app.getFilesDir(), "projects");
@@ -115,6 +117,8 @@ final class AppTools {
                             + "Permission presets (Review/Auto/Yolo) and rules are not changeable here.",
                     "\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}", "key", "value"));
             JSONArray nt = NotificationTools.tools(); for (int i = 0; i < nt.length(); i++) a.put(nt.get(i));
+            a.put(Preview.toolDef());
+            a.put(Services.toolDef());
         } catch (JSONException ignored) {
         }
         { JSONArray m = MemoryTools.tools(); for (int i = 0; i < m.length(); i++) a.put(m.opt(i)); }
@@ -132,6 +136,8 @@ final class AppTools {
         if (name.startsWith("phone_") || name.startsWith("owlbit_phone_"))
             return PhoneTools.call(name, a);
         if (name.startsWith("notifications_") || name.startsWith("owlbit_notifications_")) return NotificationTools.call(name, a);
+        if (name.equals("preview") || name.equals("owlbit_preview")) return Preview.call(a, SCOPE.get());
+        if (name.equals("service") || name.equals("owlbit_service")) return Services.call(a, SCOPE.get());
         try {
             switch (name) {
             case "automation_create": return automationCreate(a);

@@ -333,7 +333,9 @@ final class Toolbox {
         if (!ready(c))
             return "\n# Your computer\n\nYou run on the user's Android phone. Developer tools (bash, apt, python, node, git…) "
                     + "are still being set up in the background" + (state.isEmpty() ? "" : " (" + state + ")")
-                    + "; until then only Android's own /system/bin commands and curl are available.\n";
+                    + "; until then only Android's own /system/bin commands and curl are available. Anything you start in your "
+                    + "shell stops when your turn ends: use `owlbit_service` for what must keep running and `owlbit_preview` "
+                    + "to give the user a link to a page or file you made ($OWL_PREVIEW + its path also works).\n";
         return "\n# Your computer\n\nYou run natively on the user's Android phone (Bionic userspace, no Linux distro, no proot). "
                 + "It is a real development machine: bash, coreutils, curl, tar, apt and dpkg are installed, and you can "
                 + "install anything from the Termux package repository (thousands of packages) yourself with "
@@ -352,11 +354,20 @@ final class Toolbox {
                 + "--location=user`). Native addons need `pkg install -y python make clang binutils` first. There is no "
                 + "system keychain (keytar/libsecret) on Android: when a tool can't store its login there, use its "
                 + "file/plain-text or token option (e.g. an env var or config file) instead.\n"
-                + "Anything you start in the background stops when your turn ends, so never start a web server just to "
-                + "show the user a page or file you made: the app already serves your working folder. The link is "
-                + "$OWL_PREVIEW followed by the file's path relative to your working folder (e.g. "
-                + "`echo \"$OWL_PREVIEW/preview/index.html\"`); give the user that full link. It keeps working after your "
-                + "turn, and relative links, images and styles in the page load from the same folder.\n";
+                + "Anything you start in your own shell, even in the background, is stopped when your turn ends. You "
+                + "decide what keeps running and for how long:\n"
+                + "- Something that must keep running after your turn (a dev server, a watcher, a tunnel, a bot): start it "
+                + "with `owlbit_service` (action start, with the command, optionally cwd, name and `minutes` to stop by "
+                + "itself). It runs in this same environment, belongs to this conversation and keeps going until you stop "
+                + "it, its time is up or the app closes. Check it with list (status, ports) and logs; a server's link is "
+                + "http://127.0.0.1:<port>/.\n"
+                + "- A page or file you made: never start a server just to show it. The app already serves your working "
+                + "folder at $OWL_PREVIEW followed by the path relative to it (e.g. `echo \"$OWL_PREVIEW/preview/index.html\"`), "
+                + "and `owlbit_preview` (action share) gives a file or folder its own link, optionally for `minutes`. Both "
+                + "keep working after your turn, with relative links, images and styles loading from the same folder. "
+                + "Give the user the full link.\n"
+                + "- Stop what is no longer needed (`owlbit_service` stop, `owlbit_preview` stop), and before telling the "
+                + "user something is running or shared, confirm it with that tool's list: never claim it from memory.\n";
     }
 
     /** dpkg wrapper: rewrites each Termux .deb (and apt's --recursive folder of them) for this app's prefix. */

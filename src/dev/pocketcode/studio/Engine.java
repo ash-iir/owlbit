@@ -94,6 +94,23 @@ final class Engine {
             e.put("OWL_PREVIEW", preview);
         return pb;
     }
+    /**
+     * The environment of the agent's shells (developer tools, the user's variables, $OWL_PREVIEW) for a process the
+     * app itself runs, e.g. a long-running service ({@link Services}), which is not under any engine.
+     */
+    static ProcessBuilder shell(Context c, File cwd) {
+        Engine e = new Engine(c);
+        try {
+            ProcessBuilder pb = e.base(cwd);
+            Map<String, String> env = pb.environment();
+            env.put("BUN", e.bun());
+            env.put("RG", new File(e.bin, "librg.so").getPath());
+            for (Map.Entry<String, String> x : new Policy(c).env().entrySet()) env.put(x.getKey(), x.getValue());
+            return pb;
+        } finally {
+            e.timer.shutdownNow();
+        }
+    }
     ProcessBuilder cli(File cwd, String... args) {
         ProcessBuilder pb = base(cwd);
         ArrayList<String> cmd = new ArrayList<>(Arrays.asList(bun(), "--smol", "--no-install",
@@ -1223,6 +1240,9 @@ final class Engine {
             if (instructions != null)
                 config.put("instructions", new JSONArray().put(instructions.getAbsolutePath()));
             JSONObject mcp = policy.mcp();
+            JSONObject own = mcp == null ? null : mcp.optJSONObject("owlbit");
+            if (own != null) // which conversation and folder the app's own tools act for (services, shared links)
+                own.put("url", own.optString("url") + "/" + Services.scope(app, brain, cwd));
             if (mcp != null)
                 config.put("mcp", mcp);
             for (Map.Entry<String, String> e : policy.env().entrySet())

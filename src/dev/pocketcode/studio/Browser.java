@@ -382,7 +382,7 @@ final class Browser {
                     r = new Reply();
                     r.code = 404;
                 } else if ("POST".equals(p[0]) && p[1].startsWith("/mcp/" + TOKEN + "/app"))
-                    r = appPost(new String(body, "UTF-8"), h.get("mcp-session-id"));
+                    r = appPost(new String(body, "UTF-8"), h.get("mcp-session-id"), p[1].substring(("/mcp/" + TOKEN + "/app").length()));
                 else if ("POST".equals(p[0]))
                     r = post(new String(body, "UTF-8"), h.get("mcp-session-id"));
                 else if ("DELETE".equals(p[0])) {
@@ -656,7 +656,8 @@ final class Browser {
         }
         return r;
     }
-    private static Reply appPost(String body, String sid) {
+    /** {@code tail} is what follows ".../app" in the address: "/&lt;scope&gt;" names the run's conversation (Services.scope). */
+    private static Reply appPost(String body, String sid, String tail) {
         Reply r = new Reply();
         r.session = sid != null ? sid : "a" + sessionIds.incrementAndGet() + "-" + Long.toHexString(System.nanoTime());
         try {
@@ -676,7 +677,15 @@ final class Browser {
                 res = new org.json.JSONObject().put("tools", AppTools.tools());
             else if ("tools/call".equals(method) && p != null) {
                 org.json.JSONObject args = p.optJSONObject("arguments");
-                res = AppTools.call(p.optString("name"), args == null ? new org.json.JSONObject() : args);
+                String scope = tail.startsWith("/") ? tail.substring(1) : "";
+                int q = scope.indexOf('?');
+                if (q >= 0) scope = scope.substring(0, q);
+                AppTools.SCOPE.set(scope.replaceAll("[^0-9a-f]", ""));
+                try {
+                    res = AppTools.call(p.optString("name"), args == null ? new org.json.JSONObject() : args);
+                } finally {
+                    AppTools.SCOPE.remove();
+                }
             } else if ("ping".equals(method))
                 res = new org.json.JSONObject();
             else {
@@ -950,6 +959,8 @@ final class Browser {
             + "`owlbit_phone_open` opens apps (`owlbit_phone_apps` lists them), links, maps or settings, or drafts an SMS, email, "
             + "call or share that the user sends themselves (never say it was sent). `owlbit_phone_status`, `owlbit_phone_speak` "
             + "and `owlbit_phone_clipboard_get/set` read the phone's state, speak aloud and use the clipboard.\n"
+            + "`owlbit_service` runs what must outlive your turn (dev servers, watchers, tunnels) and `owlbit_preview` "
+            + "shares a file or folder as a link; see Your computer.\n"
             + "\nAn automation can also run when a phone notification arrives: give automation_create/update a `trigger` "
             + "{type:'notification', app, contains, cooldownMin} (schedule may stay manual); the run's prompt then ends with the "
             + "notification. `owlbit_notifications_recent` reads recent notifications and `owlbit_notifications_access` checks "
