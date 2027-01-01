@@ -138,6 +138,8 @@ final class Engine {
      * Inactivity watchdog: stops the process only after {@code seconds} with no output at all, so long tasks that keep
      * working (tool calls, streamed text) are never cut off by a fixed total time. Callers stamp {@link #last}.
      */
+    /** Quiet time after a turn's final step before a process that stays up is taken as finished. */
+    static final long SETTLE_MS = 45_000L;
     static final class Watch {
         volatile long last = System.currentTimeMillis();
         volatile boolean fired;
@@ -1091,9 +1093,44 @@ final class Engine {
         Watch watchdog = watch(p, seconds);
         StringBuilder last = new StringBuilder();
         List<String> unsteered = new ArrayList<>();
+        // The turn's answer is in (final step with reason "stop", no tool or helper still running) but the process
+        // stays up, e.g. held by a command the agent left running in the background (a preview server): after a
+        // quiet grace the turn counts as finished instead of waiting out the no-reply timer and reporting a failure.
+        long[] finalAt = {0};
+        boolean[] ended = {false};
+        java.util.Set<String> jobs = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        ScheduledFuture<?> settle = timer.scheduleWithFixedDelay(() -> {
+            long at = finalAt[0];
+            if (ended[0] || at == 0 || !p.isAlive() || HOLDS.get() > 0 || !busy.isEmpty() || !jobs.isEmpty())
+                return;
+            if (System.currentTimeMillis() - at > SETTLE_MS) {
+                ended[0] = true;
+                p.destroy(); // the engine only; a background command it started is left as the agent meant it
+                timer.schedule(() -> { if (p.isAlive()) stop(p); }, 10, TimeUnit.SECONDS);
+            }
+        }, 5, 5, TimeUnit.SECONDS);
         try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"))) {
             for (String line; (line = in.readLine()) != null;) {
                 watchdog.last = System.currentTimeMillis();
+                finalAt[0] = 0;
+                if (line.startsWith("{") && (line.contains("\"step_finish\"") || line.contains("\"subagent_job\"")))
+                    try {
+                        JSONObject e = new JSONObject(line);
+                        if ("subagent_job".equals(e.optString("type"))) {
+                            JSONObject info = e.optJSONObject("info");
+                            String id = info == null ? "" : info.optString("childSessionID", info.optString("id"));
+                            String st = info == null ? "" : info.optString("status").toLowerCase(Locale.ROOT);
+                            if (!id.isEmpty()) {
+                                if (st.matches(".*(complete|done|finish|fail|error|stop|cancel|abort).*")) jobs.remove(id);
+                                else jobs.add(id);
+                            }
+                        } else {
+                            JSONObject part = e.optJSONObject("part");
+                            if ("stop".equals(part == null ? e.optString("reason") : part.optString("reason")))
+                                finalAt[0] = System.currentTimeMillis();
+                        }
+                    } catch (JSONException ignored) {
+                    }
                 if (last.length() < 1400)
                     last.append(line, 0, Math.min(1400, line.length())).append('\n');
                 if (line.startsWith("{")) {
@@ -1118,15 +1155,20 @@ final class Engine {
                 sink.accept(line);
             }
             int status = p.waitFor();
+            if (ended[0])
+                return unsteered;
             if (watchdog.fired)
                 throw new IOException(watchdog.reason());
             if (status != 0 && handle.get() != null)
                 throw new IOException(exitMessage(status, last.toString()));
         } catch (IOException e) {
+            if (ended[0])
+                return unsteered;
             if (watchdog.fired)
                 throw new IOException(watchdog.reason());
             throw e;
         } finally {
+            settle.cancel(false);
             watchdog.cancel(false);
             if (p.isAlive())
                 stop(p);
