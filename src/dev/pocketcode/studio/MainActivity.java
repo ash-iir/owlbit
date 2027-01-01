@@ -1037,8 +1037,13 @@ public final class MainActivity extends Workspace {
         synchronized (STAGES) {
             int[] u = STAGES.get(p.root.getName());
             if (u == null || u[0] <= 0) {
-                p.prepare();
+                boolean cut = p.interrupted(); // the app was killed mid-run: keep that run's work, don't start over
+                if (!cut)
+                    p.prepare();
+                Project.write(p.inUse(), "run");
                 u = new int[2];
+                if (cut)
+                    u[1] = 1;
                 STAGES.put(p.root.getName(), u);
             }
             u[0]++;

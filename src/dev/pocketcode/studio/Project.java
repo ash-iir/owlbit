@@ -182,6 +182,10 @@ final class Project {
     boolean pending() {
         return ready.isFile() && stage.isDirectory();
     }
+    /** Marks the staging folder as in use by live runs; left behind only when the app was killed mid-run. */
+    File inUse() { return new File(root, "staging"); }
+    /** A run was cut off by an app restart while working here: its staging folder still holds that work. */
+    boolean interrupted() { return inUse().isFile() && stage.isDirectory() && !pending(); }
     void prepare() throws IOException {
         if (pending())
             throw new IOException("Review changes first");
@@ -216,6 +220,7 @@ final class Project {
         }
     }
     List<String> finish() throws IOException {
+        Files.deleteIfExists(inUse().toPath());
         List<String> changes = differences();
         if (changes.isEmpty())
             discard();
@@ -240,6 +245,7 @@ final class Project {
         new History(this).snapshot("Agent changes kept", "");
     }
     void discard() throws IOException {
+        Files.deleteIfExists(inUse().toPath());
         Files.deleteIfExists(ready.toPath());
         erase(stage);
     }
