@@ -351,7 +351,12 @@ final class Toolbox {
                 + "packages, run it again with `--allow-scripts=<those packages>` (or `npm config set allow-scripts=<pkgs> "
                 + "--location=user`). Native addons need `pkg install -y python make clang binutils` first. There is no "
                 + "system keychain (keytar/libsecret) on Android: when a tool can't store its login there, use its "
-                + "file/plain-text or token option (e.g. an env var or config file) instead.\n";
+                + "file/plain-text or token option (e.g. an env var or config file) instead.\n"
+                + "Anything you start in the background stops when your turn ends, so never start a web server just to "
+                + "show the user a page or file you made: the app already serves your working folder. The link is "
+                + "$OWL_PREVIEW followed by the file's path relative to your working folder (e.g. "
+                + "`echo \"$OWL_PREVIEW/preview/index.html\"`); give the user that full link. It keeps working after your "
+                + "turn, and relative links, images and styles in the page load from the same folder.\n";
     }
 
     /** dpkg wrapper: rewrites each Termux .deb (and apt's --recursive folder of them) for this app's prefix. */

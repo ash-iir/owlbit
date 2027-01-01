@@ -89,6 +89,9 @@ final class Engine {
         e.put("LANG", "en_US.UTF-8");
         e.put("NO_COLOR", "1");
         Toolbox.env(app, e); // the agent's developer tools (bash, apt, python, node, git…), when installed
+        String preview = cwd == null ? "" : Preview.base(app, cwd); // pages the agent builds, served by the app itself
+        if (!preview.isEmpty())
+            e.put("OWL_PREVIEW", preview);
         return pb;
     }
     ProcessBuilder cli(File cwd, String... args) {
