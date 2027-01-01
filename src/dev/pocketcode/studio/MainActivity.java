@@ -596,7 +596,26 @@ public final class MainActivity extends Workspace {
         String word = st.equals("done") ? "Done" : st.equals("failed") ? "Failed" : "Stopped";
         return word + (took.isEmpty() ? "" : " · " + took);
     }
-    /** One subagent in the conversation: its name, what it is doing now, and tap to open its own conversation. */
+    static int subColor(String status) {
+        return status.equals("running") ? BLUE : status.equals("done") ? GREEN : status.equals("failed") ? RED : DIM;
+    }
+    /** Its record now: the live one, else the saved one (a helper still "running" from a closed app stopped). */
+    JSONObject subNow(String sid, JSONObject saved) {
+        JSONObject x = liveSub(sid);
+        if (x != null)
+            return x;
+        if (!"running".equals(saved.optString("status")))
+            return saved;
+        JSONObject y;
+        try {
+            y = new JSONObject(saved.toString());
+        } catch (JSONException e) {
+            y = new JSONObject();
+        }
+        jput(y, "status", "stopped");
+        return y;
+    }
+    /** One subagent in the conversation: "Started ‹name›", what it does right now, tap for its own conversation. */
     View subCard(String json) {
         JSONObject saved;
         try {
@@ -606,37 +625,37 @@ public final class MainActivity extends Workspace {
         }
         String sid = saved.optString("sid");
         LinearLayout card = row();
-        card.setBackground(bg(ELEVATED, 14, LINE));
-        pad(card, 12, 9);
-        card.addView(ag("fork", LINK, 16), lp(20, 36));
+        card.setBackground(bg(0xff0e0e11, 14, LINE));
+        pad(card, 12, 10);
+        CoMode.Dot dot = new CoMode.Dot(this, BLUE, true);
+        card.addView(dot, lp(14, 14));
         gap(card, 10);
         LinearLayout text = col();
-        TextView name = label(saved.optString("desc", "Helper"), ts(14), TEXT);
+        LinearLayout top = row();
+        TextView verb = label("Started", ts(13.5f), muted());
+        top.addView(verb);
+        gap(top, 5);
+        TextView name = label(saved.optString("desc", "Helper"), ts(13.5f), TEXT);
         name.setTypeface(medium());
         oneLine(name);
-        text.addView(name);
+        top.addView(name, weight(0, W));
+        text.addView(top);
         TextView line = label("", ts(12.5f), MUTED);
         oneLine(line);
-        text.addView(line);
+        text.addView(line, margin(F, W, 0, 2, 0, 0));
         card.addView(text, weight(0, W));
         gap(card, 8);
         card.addView(ag("right", DIM, 16), lp(18, 36));
         Runnable draw = () -> {
-            JSONObject x = liveSub(sid);
-            if (x == null) {
-                x = saved;
-                if ("running".equals(x.optString("status"))) { // the app closed while it worked
-                    x = new JSONObject();
-                    try {
-                        x = new JSONObject(saved.toString());
-                    } catch (JSONException ignored) {
-                    }
-                    jput(x, "status", "stopped");
-                }
-            }
+            JSONObject x = subNow(sid, saved);
+            String st = x.optString("status", "running");
+            dot.set(subColor(st), st.equals("running"));
+            verb.setText(st.equals("running") ? "Subagent" : st.equals("done") ? "Finished" : st.equals("failed") ? "Failed" : "Stopped");
             name.setText(x.optString("desc", "Helper"));
-            line.setText(subLine(x));
-            line.setTextColor("failed".equals(x.optString("status")) ? RED : MUTED);
+            String agent = x.optString("agent", "");
+            String l = subLine(x);
+            line.setText(agent.isEmpty() ? l : capitalize(agent) + " · " + l);
+            line.setTextColor(st.equals("failed") ? RED : MUTED);
         };
         draw.run();
         subCards.put(sid, draw);
@@ -659,52 +678,118 @@ public final class MainActivity extends Workspace {
         if (live.isEmpty())
             return;
         LinearLayout pill = row();
-        pill.setBackground(bg(ELEVATED, 18, STRONG_LINE));
+        pill.setBackground(bg(0xff101014, 14, LINE));
         pad(pill, 12, 0);
-        pill.addView(ag("fork", LINK, 15), lp(18, 34));
+        pill.addView(new CoMode.Dot(this, BLUE, true), lp(14, 14));
         gap(pill, 8);
-        TextView t = label(live.size() == 1 ? "1 subagent working · " + live.get(0).optString("desc", "")
-                : live.size() + " subagents working", ts(13), TEXT);
-        oneLine(t);
-        pill.addView(t, weight(0, W));
+        TextView t = label(live.size() == 1 ? "1 subagent working" : live.size() + " subagents working", ts(13.5f), TEXT);
+        pill.addView(t);
+        gap(pill, 6);
+        TextView what = label(live.size() == 1 ? live.get(0).optString("desc", "") : "", ts(12.5f), MUTED);
+        oneLine(what);
+        pill.addView(what, weight(0, W));
         gap(pill, 8);
-        pill.addView(label("View", ts(13), LINK));
-        press(pill, 0, 18, 0, () -> {
+        pill.addView(label("Open", ts(13), LINK));
+        press(pill, 0, 14, 0, () -> {
             if (live.size() == 1) {
                 JSONObject x = live.get(0);
                 openSubagent(x.optString("sid"), x.optString("dir"), x.optString("desc", "Helper"));
                 return;
             }
-            LinearLayout list = col();
-            Dialog[] box = {null};
-            for (JSONObject x : live)
-                list.addView(item("fork", x.optString("desc", "Helper"), TEXT, () -> {
+            subList(r);
+        });
+        subSlot.addView(pill, margin(F, 38, 0, 0, 0, 6));
+    }
+    /** Every subagent of a run, working ones first (like Antigravity's Subagents sheet). */
+    void subList(ChatRun r) {
+        LinearLayout list = col();
+        Dialog[] box = {null};
+        List<JSONObject> all = new ArrayList<>(r.subs.values());
+        for (int pass = 0; pass < 2; pass++) {
+            boolean working = pass == 0;
+            List<JSONObject> part = new ArrayList<>();
+            for (JSONObject x : all)
+                if ("running".equals(x.optString("status")) == working)
+                    part.add(x);
+            if (part.isEmpty())
+                continue;
+            list.addView(caps(working ? "Working" : "Earlier"), margin(F, W, 4, pass == 0 ? 0 : 14, 0, 6));
+            for (JSONObject x : part) {
+                LinearLayout h = row();
+                pad(h, 10, 0);
+                h.setMinimumHeight(dp(54));
+                String st = x.optString("status", "running");
+                h.addView(new CoMode.Dot(this, subColor(st), st.equals("running")), lp(14, 14));
+                gap(h, 12);
+                LinearLayout c = col();
+                TextView n = label(x.optString("desc", "Helper"), ts(14.5f), TEXT);
+                n.setTypeface(medium());
+                oneLine(n);
+                c.addView(n);
+                TextView l = label(subLine(x), ts(12.5f), MUTED);
+                oneLine(l);
+                c.addView(l);
+                h.addView(c, weight(0, W));
+                h.addView(ag("right", DIM, 16), lp(20, 40));
+                press(h, 0, 12, 0, () -> {
                     if (box[0] != null) box[0].dismiss();
                     openSubagent(x.optString("sid"), x.optString("dir"), x.optString("desc", "Helper"));
-                }));
-            box[0] = sheet("Subagents", list);
-            box[0].show();
-        });
-        subSlot.addView(pill, margin(F, 36, 0, 0, 0, 6));
+                });
+                list.addView(h);
+            }
+        }
+        box[0] = sheet("Subagents", list);
+        box[0].show();
     }
-    /** A subagent's own conversation, live while it works, with Stop. */
+    /** A subagent's own conversation, drawn like a chat, live while it works, with Stop. */
     void openSubagent(String sid, String dirPath, String desc) {
-        JSONObject x0 = liveSub(sid);
-        String agent = x0 == null ? "" : x0.optString("agent", "");
-        Page pg = page(desc, agent.isEmpty() ? "Subagent" : capitalize(agent) + " subagent");
+        Page pg = page(null, null);
+        pg.content.setPadding(dp(16), dp(14), dp(16), dp(24));
         LinearLayout head = row();
-        TextView status = label("", ts(13), MUTED);
-        head.addView(status, weight(0, W));
-        TextView stop = label("Stop", ts(13.5f), RED);
-        head.addView(stop, lp(W, 36));
-        pg.content.addView(head, lp(F, 36));
-        gap(pg.content, 8);
+        LinearLayout badge = row();
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(bg(0xff17223a, 12, 0));
+        badge.addView(ag("fork", LINK, 18), lp(20, 20));
+        head.addView(badge, lp(38, 38));
+        gap(head, 12);
+        LinearLayout titles = col();
+        TextView title = label(desc, ts(17), TEXT);
+        title.setTypeface(medium());
+        title.setMaxLines(2);
+        titles.addView(title);
+        LinearLayout meta = row();
+        CoMode.Dot dot = new CoMode.Dot(this, BLUE, true);
+        meta.addView(dot, lp(12, 12));
+        gap(meta, 6);
+        TextView status = label("", ts(12.5f), MUTED);
+        oneLine(status);
+        meta.addView(status, weight(0, W));
+        titles.addView(meta, margin(F, 20, 0, 2, 0, 0));
+        head.addView(titles, weight(0, W));
+        gap(head, 8);
+        TextView stop = label("Stop", ts(13), RED);
+        stop.setGravity(Gravity.CENTER);
+        stop.setBackground(bg(0x22ff5a5a, 16, 0x55ff5a5a));
+        pad(stop, 14, 0);
+        head.addView(stop, lp(W, 32));
+        pg.content.addView(head, lp(F, W));
+        gap(pg.content, 14);
+        line(pg.content);
+        gap(pg.content, 10);
         LinearLayout list = col();
         pg.content.addView(list, lp(F, W));
+        LinearLayout working = row();
+        working.addView(new CoMode.Dot(this, BLUE, true), lp(12, 12));
+        gap(working, 8);
+        TextView workLine = label("Working\u2026", ts(13), MUTED);
+        oneLine(workLine);
+        working.addView(workLine, weight(0, W));
+        pg.content.addView(working, margin(F, 28, 2, 8, 0, 0));
+        ScrollView sc = pg.content.getParent() instanceof ScrollView ? (ScrollView) pg.content.getParent() : null;
         File dir = new File(dirPath.isEmpty() && project != null ? project.stage.getAbsolutePath() : dirPath);
         boolean[] open = {true};
-        int[] shownCount = {-1};
-        press(stop, 0, 10, 0, () -> {
+        String[] sig = {""};
+        press(stop, 0, 16, 0, () -> {
             ChatRun r = runOfSub(sid);
             new Thread(() -> Engine.stopSession(dir, sid), "owl-substop").start();
             if (r != null)
@@ -720,19 +805,32 @@ public final class MainActivity extends Workspace {
                 if (!open[0])
                     return;
                 JSONObject x = liveSub(sid);
-                boolean live = x != null && "running".equals(x.optString("status"));
-                status.setText(x == null ? "" : subLine(x));
+                String st = x == null ? "" : x.optString("status", "");
+                boolean live = st.equals("running");
+                String agent = x == null ? "" : x.optString("agent", "");
+                status.setText(x == null ? "Subagent" : (agent.isEmpty() ? "" : capitalize(agent) + " subagent · ") + subLine(x));
+                dot.set(subColor(st.isEmpty() ? "done" : st), live);
+                dot.setVisibility(x == null ? View.GONE : View.VISIBLE);
                 stop.setVisibility(live ? View.VISIBLE : View.GONE);
+                working.setVisibility(live ? View.VISIBLE : View.GONE);
+                String step = x == null ? "" : x.optString("step", "");
+                workLine.setText(step.isEmpty() ? "Working\u2026" : step);
                 if (data == null) {
-                    if (shownCount[0] < 0) {
+                    if (sig[0].isEmpty()) {
                         list.removeAllViews();
                         list.addView(label("Its conversation can\u2019t be read right now. It shows up here while the "
                                 + "agent is running.", ts(13.5f), MUTED));
                     }
-                } else if (data.length() != shownCount[0]) {
-                    shownCount[0] = data.length();
-                    list.removeAllViews();
-                    for (int i = data.length() - 1; i >= 0; i--) subItem(list, data.optJSONObject(i));
+                } else {
+                    String now = data.length() + ":" + data.toString().length();
+                    if (!now.equals(sig[0])) {
+                        boolean atEnd = sc == null || sc.getChildAt(0) == null
+                                || sc.getScrollY() + sc.getHeight() >= sc.getChildAt(0).getHeight() - dp(80);
+                        sig[0] = now;
+                        subTranscript(list, data, live);
+                        if (atEnd && sc != null)
+                            sc.post(() -> sc.fullScroll(View.FOCUS_DOWN));
+                    }
                 }
                 if (live)
                     ui.postDelayed(load[0], 1500);
@@ -742,60 +840,113 @@ public final class MainActivity extends Workspace {
         pg.dialog.setOnDismissListener(d -> open[0] = false);
         pg.dialog.show();
     }
-    /** One message of a subagent's conversation (OpenCode v2 message). */
-    void subItem(LinearLayout list, JSONObject m) {
-        if (m == null)
-            return;
-        String type = m.optString("type");
-        if (type.equals("user") || type.equals("synthetic")) {
-            String t = m.optString("text", "").replaceFirst("^You are a subagent spawned by another session\\.\\s*", "").trim();
-            if (t.isEmpty())
-                return;
-            LinearLayout box = col();
-            box.setBackground(bg(ELEVATED, 14, LINE));
-            pad(box, 12, 9);
-            box.addView(caps(type.equals("user") ? "Task" : "Update"));
-            gap(box, 4);
-            TextView v = label(redact(t), ts(13.5f), TEXT);
-            v.setTextIsSelectable(true);
-            box.addView(v);
-            list.addView(box, margin(F, W, 0, 4, 0, 8));
-            return;
-        }
-        if (!type.equals("assistant"))
-            return;
-        JSONArray content = m.optJSONArray("content");
-        for (int i = 0; content != null && i < content.length(); i++) {
-            JSONObject c = content.optJSONObject(i);
-            if (c == null)
+    /** The conversation (OpenCode v2 messages, newest first) in the chat's own look: task bubble, thoughts, a
+     *  collapsible "Worked for" group of its steps, and its answers with their code blocks. */
+    void subTranscript(LinearLayout list, JSONArray data, boolean live) {
+        list.removeAllViews();
+        LinearLayout[] body = {null};
+        TextView[] label = {null};
+        long[] span = {0, 0};
+        int[] steps = {0};
+        Runnable close = () -> {
+            if (label[0] != null) {
+                long spent = span[1] > span[0] ? span[1] - span[0] : 0;
+                label[0].setText(spent >= 1000 ? "Worked for " + duration(spent)
+                        : "Worked · " + steps[0] + (steps[0] == 1 ? " step" : " steps"));
+            }
+            body[0] = null;
+            label[0] = null;
+            steps[0] = 0;
+        };
+        for (int i = data.length() - 1; i >= 0; i--) {
+            JSONObject m = data.optJSONObject(i);
+            if (m == null)
                 continue;
-            String ct = c.optString("type");
-            if (ct.equals("text")) {
+            String type = m.optString("type");
+            if (type.equals("user") || type.equals("synthetic")) {
+                String t = m.optString("text", "").replaceFirst("^You are a subagent spawned by another session\\.\\s*", "").trim();
+                if (t.isEmpty())
+                    continue;
+                close.run();
                 LinearLayout box = col();
-                prose(box, redact(c.optString("text")), false, false);
-                list.addView(box, margin(F, W, 0, 2, 0, 6));
-            } else if (ct.equals("reasoning")) {
-                String t = c.optString("text").trim();
-                if (!t.isEmpty())
-                    list.addView(thoughtRow("0\n" + redact(t)), margin(F, W, 0, 2, 0, 4));
-            } else if (ct.startsWith("tool")) {
-                JSONObject st = c.optJSONObject("state");
-                JSONObject in = c.optJSONObject("input");
-                if (in == null && st != null)
-                    in = st.optJSONObject("input");
-                String tool = c.optString("name", c.optString("tool", "tool"));
-                String target = in == null ? ""
-                        : in.optString("command", in.optString("filePath", in.optString("path",
-                                in.optString("pattern", in.optString("url", in.optString("query", ""))))));
-                String out = st == null ? c.optString("output", "") : st.optString("output", "");
-                if (!(tool.equals("shell") || tool.equals("bash")))
-                    out = "";
-                if (out.length() > 1800)
-                    out = out.substring(0, 1800) + "\u2026";
-                list.addView(toolView(redact(tool + "  " + target + (out.isEmpty() ? "" : "\n" + out))),
-                        margin(F, W, 0, 1, 0, 1));
+                box.setBackground(bg(ELEVATED, 16, LINE));
+                pad(box, 13, 9);
+                prose(box, redact(t), true, false);
+                list.addView(box, margin(W, W, 48, list.getChildCount() == 0 ? 2 : 14, 0, 12));
+                ((LinearLayout.LayoutParams) box.getLayoutParams()).gravity = Gravity.END;
+                continue;
+            }
+            if (!type.equals("assistant"))
+                continue;
+            JSONObject mt = m.optJSONObject("time");
+            JSONArray content = m.optJSONArray("content");
+            for (int k = 0; content != null && k < content.length(); k++) {
+                JSONObject c = content.optJSONObject(k);
+                if (c == null)
+                    continue;
+                String ct = c.optString("type");
+                if (ct.equals("reasoning")) {
+                    String t = c.optString("text").trim();
+                    if (t.isEmpty())
+                        continue;
+                    JSONObject tm = c.optJSONObject("time");
+                    long secs = tm == null ? 0 : Math.max(0, (tm.optLong("completed") - tm.optLong("created")) / 1000);
+                    list.addView(thoughtRow(secs + "\n" + redact(t)), margin(F, W, 0, 2, 0, 6));
+                } else if (ct.equals("text")) {
+                    String t = c.optString("text").trim();
+                    if (t.isEmpty())
+                        continue;
+                    close.run();
+                    LinearLayout box = col();
+                    richText(box, redact(t));
+                    list.addView(box, margin(F, W, 0, 4, 0, 8));
+                } else if (ct.startsWith("tool")) {
+                    if (body[0] == null) {
+                        LinearLayout group = col();
+                        LinearLayout h = row();
+                        label[0] = label("Worked", ts(13.5f), muted());
+                        h.addView(label[0]);
+                        gap(h, 4);
+                        View chev = ag("chevron", muted(), 15);
+                        chev.setRotation(live ? 0 : -90);
+                        h.addView(chev, lp(16, 26));
+                        group.addView(h, lp(F, 30));
+                        LinearLayout gb = col();
+                        gb.setVisibility(live ? View.VISIBLE : View.GONE);
+                        group.addView(gb, margin(F, W, 2, 2, 0, 4));
+                        press(h, 0, 10, 0, () -> {
+                            boolean o = gb.getVisibility() != View.VISIBLE;
+                            gb.setVisibility(o ? View.VISIBLE : View.GONE);
+                            chev.animate().rotation(o ? 0 : -90).setDuration(150).start();
+                        });
+                        list.addView(group, margin(F, W, 0, 2, 0, 6));
+                        body[0] = gb;
+                        span[0] = mt == null ? 0 : mt.optLong("created", 0);
+                        span[1] = span[0];
+                    }
+                    if (mt != null)
+                        span[1] = Math.max(span[1], mt.optLong("completed", mt.optLong("created", 0)));
+                    steps[0]++;
+                    JSONObject st = c.optJSONObject("state");
+                    JSONObject in = c.optJSONObject("input");
+                    if (in == null && st != null)
+                        in = st.optJSONObject("input");
+                    String tool = c.optString("name", c.optString("tool", "tool"));
+                    String target = in == null ? ""
+                            : in.optString("command", in.optString("filePath", in.optString("path",
+                                    in.optString("pattern", in.optString("url", in.optString("query", ""))))));
+                    Object res = st == null ? c.opt("output") : st.opt("output");
+                    String out = res == null ? "" : String.valueOf(res);
+                    if (!(tool.equals("shell") || tool.equals("bash")))
+                        out = "";
+                    if (out.length() > 1800)
+                        out = out.substring(0, 1800) + "\u2026";
+                    body[0].addView(toolView(redact(tool + "  " + target + (out.isEmpty() ? "" : "\n" + out))),
+                            margin(F, W, 0, 1, 0, 1));
+                }
             }
         }
+        close.run();
     }
     /** Writes a run's conversation to its file (from the screen's fields when it is the one on screen). */
     void saveRun(ChatRun r) {
@@ -4453,6 +4604,45 @@ public final class MainActivity extends Workspace {
         return s == null || s.isEmpty() ? "Tool" : Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 
+    /** An answer's text with its code blocks (the chat's own look), into box. */
+    void richText(LinearLayout box, String text) {
+        if (!text.contains("```")) {
+            prose(box, text, false, false);
+            return;
+        }
+            Matcher fence = Pattern.compile("(?s)```([^\\n]*)\\n(.*?)```").matcher(text);
+            int at = 0;
+            while (fence.find()) {
+                prose(box, text.substring(at, fence.start()).trim(), false, false);
+                String source = fence.group(2);
+                LinearLayout block = col();
+                block.setBackground(bg(CODE_BG, 12, LINE));
+                LinearLayout bar = row();
+                pad(bar, 12, 0);
+                String lang = fence.group(1).trim();
+                TextView name = mono(lang.isEmpty() ? "code" : lang, 12, muted());
+                oneLine(name);
+                bar.addView(name, weight(0, 34));
+                View copy = ag("copy", muted(), 15);
+                press(copy, 0, 12, 0, () -> { copyText(source); pulse(copy); });
+                copy.setContentDescription("Copy code");
+                bar.addView(copy, lp(34, 32));
+                block.addView(bar);
+                line(block);
+                HorizontalScrollView scroll = new HorizontalScrollView(this);
+                scroll.setHorizontalScrollBarEnabled(false);
+                TextView code = mono(
+                        source.endsWith("\n") ? source.substring(0, source.length() - 1) : source, 13, TEXT);
+                code.setTextSize(sp(13));
+                code.setTextIsSelectable(true);
+                pad(code, 12, 11);
+                scroll.addView(code);
+                block.addView(scroll, lp(F, W));
+                box.addView(block, margin(F, W, 0, 9, 0, 9));
+                at = fence.end();
+            }
+            prose(box, text.substring(at).trim(), false, false);
+    }
     void bubble(String role, String text) {
         if (stream == null)
             return;
@@ -4529,40 +4719,9 @@ public final class MainActivity extends Workspace {
             box.addView(caps("Request stopped"));
             gap(box, 6);
         }
-        if (!me && !error && text.contains("```")) {
-            Matcher fence = Pattern.compile("(?s)```([^\\n]*)\\n(.*?)```").matcher(text);
-            int at = 0;
-            while (fence.find()) {
-                prose(box, text.substring(at, fence.start()).trim(), false, false);
-                String source = fence.group(2);
-                LinearLayout block = col();
-                block.setBackground(bg(CODE_BG, 12, LINE));
-                LinearLayout bar = row();
-                pad(bar, 12, 0);
-                String lang = fence.group(1).trim();
-                TextView name = mono(lang.isEmpty() ? "code" : lang, 12, muted());
-                oneLine(name);
-                bar.addView(name, weight(0, 34));
-                View copy = ag("copy", muted(), 15);
-                press(copy, 0, 12, 0, () -> { copyText(source); pulse(copy); });
-                copy.setContentDescription("Copy code");
-                bar.addView(copy, lp(34, 32));
-                block.addView(bar);
-                line(block);
-                HorizontalScrollView scroll = new HorizontalScrollView(this);
-                scroll.setHorizontalScrollBarEnabled(false);
-                TextView code = mono(
-                        source.endsWith("\n") ? source.substring(0, source.length() - 1) : source, 13, TEXT);
-                code.setTextSize(sp(13));
-                code.setTextIsSelectable(true);
-                pad(code, 12, 11);
-                scroll.addView(code);
-                block.addView(scroll, lp(F, W));
-                box.addView(block, margin(F, W, 0, 9, 0, 9));
-                at = fence.end();
-            }
-            prose(box, text.substring(at).trim(), false, false);
-        } else
+        if (!me && !error && text.contains("```"))
+            richText(box, text);
+        else
             prose(box, text, me, error);
         LinearLayout.LayoutParams p = margin(me ? W : F, W, me ? 48 : 0, me ? 14 : 4, 0, me ? 12 : 8);
         p.gravity = me ? Gravity.END : Gravity.START;

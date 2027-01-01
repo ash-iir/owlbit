@@ -2099,38 +2099,48 @@ final class CoMode implements CoView.Source {
         TextView sub = a.label("", a.ts(12.5f), Ui.MUTED);
         a.oneLine(sub);
         card.addView(sub, a.margin(Ui.F, Ui.W, 28, 2, 0, 0));
-        LinearLayout chips = a.row();
-        HorizontalScrollView hs = new HorizontalScrollView(a);
-        hs.setHorizontalScrollBarEnabled(false);
-        hs.addView(chips);
-        card.addView(hs, a.margin(Ui.F, Ui.W, 28, 8, 0, 0));
-        TextView act = a.label("", a.ts(12.5f), Ui.DIM);
-        a.oneLine(act);
-        card.addView(act, a.margin(Ui.F, Ui.W, 28, 7, 0, 0));
-        TextView open = a.label("Open Co mode  ›", a.ts(13.5f), Ui.LINK);
+        // the team, one row each (like a coordinator's reply listing its workers): who, state, what it does now
+        LinearLayout rows = a.col();
+        card.addView(rows, a.margin(Ui.F, Ui.W, 28, 8, 0, 0));
+        TextView open = a.label("Open Co mode  \u203a", a.ts(13.5f), Ui.LINK);
         card.addView(open, a.margin(Ui.W, Ui.W, 28, 8, 0, 0));
         int[] sig = {-1};
         Runnable refresh = () -> {
             tt.setText(title.isEmpty() || title.equalsIgnoreCase("Co mode") ? "Co mode" : title);
-            // While live, the status row above the composer carries the details; the card stays compact.
-            sub.setVisibility(live ? View.GONE : View.VISIBLE);
-            act.setVisibility(live ? View.GONE : View.VISIBLE);
             liveDot.set(live ? Ui.GREEN : verified || outcome.equals("answered") ? Ui.GREEN : Ui.DIM, live);
             lt.setText(live ? "Live" : outcome.isEmpty() ? "Ended" : CoView.cap(outcome));
-            sub.setText(summary());
-            StringBuilder s = new StringBuilder();
-            for (Member m : snapshot()) s.append(m.name).append(m.status);
-            if (s.toString().hashCode() != sig[0]) {
-                sig[0] = s.toString().hashCode();
-                fillChips(chips);
+            String sm = summary();
+            sub.setText(live && phase.equals("Planning") ? "Planning the team\u2026" : sm);
+            StringBuilder sg = new StringBuilder();
+            for (Member m : snapshot()) sg.append(m.name).append(m.status).append(m.activity);
+            if (sg.toString().hashCode() == sig[0])
+                return;
+            sig[0] = sg.toString().hashCode();
+            rows.removeAllViews();
+            int n = 0, more = 0;
+            for (Member m : snapshot()) {
+                if (m.role.equals("monitor"))
+                    continue;
+                if (n >= 6) {
+                    more++;
+                    continue;
+                }
+                n++;
+                LinearLayout r = a.row();
+                r.addView(new Dot(a, statusColor(m.status), active(m.status)), a.lp(12, 12));
+                a.gap(r, 8);
+                TextView who = a.label(m.role.equals("coordinator") ? "coordinator" : "@" + m.name, a.ts(13), Ui.TEXT);
+                who.setTypeface(Ui.medium());
+                r.addView(who);
+                a.gap(r, 8);
+                String doing = m.activity.isEmpty() ? CoView.cap(m.status) : firstLine(stripMentions(m.activity));
+                TextView w = a.label(doing, a.ts(12.5f), m.status.equals("failed") ? Ui.RED : Ui.MUTED);
+                a.oneLine(w);
+                r.addView(w, a.weight(0, Ui.W));
+                rows.addView(r, a.lp(Ui.F, 24));
             }
-            Member busy = null;
-            for (Member m : snapshot())
-                if (m.turnStart > 0 && !m.role.equals("monitor"))
-                    busy = m;
-            Post lp = lastPost();
-            act.setText(busy != null ? "@" + busy.name + " · " + busy.activity
-                                     : lp != null ? "@" + lp.from + ": " + firstLine(stripMentions(lp.text)) : "Starting…");
+            if (more > 0)
+                rows.addView(a.label("+" + more + " more", a.ts(12.5f), Ui.DIM), a.lp(Ui.F, 22));
         };
         refresh.run();
         card.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
@@ -2146,40 +2156,33 @@ final class CoMode implements CoView.Source {
         return card;
     }
 
-    /** Live status row above the composer while Co mode runs. */
+    /** Live status row above the composer while Co mode runs (same pill as working subagents). */
     View statusRow() {
-        LinearLayout box = a.col();
+        LinearLayout box = a.row();
         box.setBackground(a.bg(0xff101014, 14, Ui.LINE));
-        box.setPadding(a.dp(12), a.dp(8), a.dp(10), a.dp(8));
-        LinearLayout top = a.row();
-        top.addView(new Dot(a, Ui.BLUE, true), a.lp(14, 14));
-        a.gap(top, 8);
-        TextView t = a.label("", a.ts(13.5f), Ui.TEXT);
-        a.oneLine(t);
-        top.addView(t, a.weight(0, Ui.W));
-        a.gap(top, 8);
-        top.addView(a.label("Open", a.ts(13), Ui.LINK));
-        box.addView(top, a.lp(Ui.F, 22));
-        LinearLayout rows = a.col();
-        box.addView(rows, a.lp(Ui.F, Ui.W));
+        box.setPadding(a.dp(12), 0, a.dp(12), 0);
+        box.setMinimumHeight(a.dp(38));
+        box.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        Dot d = new Dot(a, Ui.BLUE, true);
+        box.addView(d, a.lp(14, 14));
+        a.gap(box, 8);
+        TextView t = a.label("Co mode", a.ts(13.5f), Ui.TEXT);
+        box.addView(t);
+        a.gap(box, 6);
+        TextView sub = a.label("", a.ts(12.5f), Ui.MUTED);
+        a.oneLine(sub);
+        box.addView(sub, a.weight(0, Ui.W));
+        a.gap(box, 8);
+        box.addView(a.label("Open", a.ts(13), Ui.LINK));
         Runnable refresh = () -> {
-            t.setText("Co mode · " + summary());
-            rows.removeAllViews();
-            int shown = 0;
-            for (Member m : snapshot()) {
-                if (m.role.equals("monitor") || !(m.turnStart > 0 || m.queued) || shown >= 3)
-                    continue;
-                shown++;
-                LinearLayout r = a.row();
-                r.setPadding(a.dp(2), 0, 0, 0);
-                r.addView(new Dot(a, statusColor(m.status), true), a.lp(10, 10));
-                a.gap(r, 8);
-                TextView w = a.label("@" + m.name + "  " + (m.activity.isEmpty() ? "working" : m.activity), a.ts(12.5f),
-                        Ui.MUTED);
-                a.oneLine(w);
-                r.addView(w, a.weight(0, Ui.W));
-                rows.addView(r, a.lp(Ui.F, 20));
-            }
+            Member busy = null;
+            for (Member m : snapshot())
+                if (m.turnStart > 0 && !m.role.equals("monitor"))
+                    busy = m;
+            String line = phase.equals("Planning") ? "Planning the team\u2026" : summary();
+            if (busy != null && !phase.equals("Planning") && !busy.activity.isEmpty())
+                line += " \u00b7 @" + busy.name + " " + firstLine(stripMentions(busy.activity));
+            sub.setText(line);
         };
         refresh.run();
         box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
