@@ -385,6 +385,20 @@ final class HeadlessRunner {
                                     path += "\n" + output;
                             }
                         }
+                        JSONObject smd = state == null ? null : state.optJSONObject("metadata");
+                        String subSid = smd == null || smd.optJSONObject("metadata") == null ? ""
+                                : smd.optJSONObject("metadata").optString("sessionID");
+                        if ("subagent".equals(tool) && error.isEmpty() && !subSid.isEmpty()) {
+                            // a background helper: the same card as in the app (this run waits for it to finish)
+                            JSONObject in = state.optJSONObject("input");
+                            JSONObject took = state.optJSONObject("time");
+                            out.add(msg("subagent", new JSONObject().put("sid", subSid)
+                                    .put("desc", redact.apply(in == null ? "Helper" : in.optString("description", "Helper")))
+                                    .put("agent", in == null ? "" : in.optString("agent", ""))
+                                    .put("dir", stage).put("status", "done")
+                                    .put("t0", took == null ? 0 : took.optLong("start", 0)).toString()));
+                            return;
+                        }
                         String desc = redact.apply(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
                         JSONObject m = msg("tool", desc);
                         JSONObject took = state == null ? null : state.optJSONObject("time");

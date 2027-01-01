@@ -246,6 +246,15 @@ final class Policy {
             + "what you couldn't do and what the user can do about it.\n";
 
     /** Writes the instructions file (agent behaviour + artifacts + user rules) and returns it. */
+    static final String SUBAGENTS = "\n# Subagents\n\nYou can hand work to helper agents with the `subagent` tool. "
+            + "Each one starts with a clean context in the background, works in parallel with you and with the "
+            + "others, and reports back when it is done. Use them when a task has parts that do not depend on each "
+            + "other: researching several sources or places at once, checking separate files or modules, running a "
+            + "long build or test while you keep working. Start the independent ones in the same step so they run "
+            + "at the same time, give each a short `description` (it is shown to the user as its name) and a "
+            + "complete `prompt` with every detail it needs, since it cannot see this conversation. Do not use "
+            + "them for a quick single step you can do yourself faster. While they run, do the non-overlapping "
+            + "work or call `wait`; never poll them. Check what they report before you rely on it.\n";
     File instructions(File brain, boolean planOnly) throws Exception {
         if (brain == null)
             return null;
@@ -257,8 +266,11 @@ final class Policy {
             s.append(CoMode.MEMBER_RULES.replace("{BOARD}", new File(brain, "board.md").getAbsolutePath())
                              .replace("{OUTBOX}", new File(brain, "outbox").getAbsolutePath())
                              .replace("{POST}", new File(brain, "post.sh").getAbsolutePath()));
-        else
+        else {
             s.append(text(b, ask, planOnly, Prefs.knowledgeWork(), Prefs.fast()));
+            if (Prefs.bool(Prefs.SUBAGENTS, true))
+                s.append(SUBAGENTS);
+        }
         s.append(Toolbox.instructions(a));
         s.append(FINISH);
         if (Browser.enabled() && (WebAgent.on() || Browser.available(a)))

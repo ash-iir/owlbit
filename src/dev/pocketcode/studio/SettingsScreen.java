@@ -356,6 +356,10 @@ final class SettingsScreen {
                 a.dropdown(new String[] {"Always Ask", "Always Proceed"}, index(review, Prefs.str(Prefs.PLAN_REVIEW, "ask")),
                         i -> Prefs.put(Prefs.PLAN_REVIEW, review[i]))));
         a.divider(agent);
+        agent.addView(a.settingRow("Subagents",
+                "Let the agent hand side tasks to helper agents that work in parallel in the background.",
+                a.toggle(Prefs.bool(Prefs.SUBAGENTS, true), on -> Prefs.put(Prefs.SUBAGENTS, on))));
+        a.divider(agent);
         agent.addView(new MemoryScreen(a).row());
 
         section(c, "Application", null);

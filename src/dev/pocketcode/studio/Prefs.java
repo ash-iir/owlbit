@@ -11,6 +11,7 @@ final class Prefs {
     static final String ENTER_SENDS = "ag.enterSends";      // boolean, default false
     static final String MODE = "ag.mode";                   // "planning" (default) | "fast"  (conversation mode)
     static final String PREVENT_SLEEP = "ag.preventSleep";  // boolean, default false (keep screen on while agent runs)
+    static final String SUBAGENTS = "ag.subagents";  // boolean, default true (agent may start background subagents)
     // Preferences › Appearance
     static final String STEPS = "ag.steps";                 // "default" | "verbose"
     static final String CONTRAST = "ag.contrast";           // "default" | "strong"

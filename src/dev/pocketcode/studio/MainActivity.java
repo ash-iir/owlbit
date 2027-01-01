@@ -105,6 +105,8 @@ public final class MainActivity extends Workspace {
         final List<Runnable> after = new ArrayList<>();
         /** Tools still running: part id → {tool, target, output, start}; drawn again when the chat comes back. */
         final Map<String, Object[]> tools = new LinkedHashMap<>();
+        /** Background subagents this run started: child session → its record (sid, desc, agent, status, t0…). */
+        final Map<String, JSONObject> subs = new LinkedHashMap<>();
         // the conversation's state while it is not on screen
         JSONArray messages = new JSONArray();
         String session = "", chatTitle = "", chatAutomation = "", preset = "", thinkingText = "Thinking\u2026",
@@ -266,6 +268,7 @@ public final class MainActivity extends Workspace {
     }
     /** The run is over: its chat is no longer live, its engine is closed and the notification follows. */
     void endRun(ChatRun r) {
+        settleSubagents(r);
         if (runs.get(r.key) == r)
             runs.remove(r.key);
         boolean wasShown = shown(r);
@@ -304,6 +307,7 @@ public final class MainActivity extends Workspace {
         Engine e = r.engine;
         if (e != null)
             e.cancel();
+        stopSubagents(r);
         think(r, "Stopping\u2026");
     }
     void stopAllRuns() {
@@ -397,6 +401,401 @@ public final class MainActivity extends Workspace {
         r.tools.remove(id);
         if (shown(r))
             doneTool(id);
+    }
+    // ------------------------------------------------------------------ subagents (Agy-style background helpers)
+    /** Subagent cards on screen: child session → redraw its status line. */
+    final Map<String, Runnable> subCards = new HashMap<>();
+    LinearLayout subSlot;
+    boolean subTicking;
+    final Runnable subTicker = new Runnable() {
+        @Override
+        public void run() {
+            boolean any = false;
+            for (Runnable f : new ArrayList<>(subCards.values())) f.run();
+            ChatRun r = shownRun;
+            if (r != null)
+                for (JSONObject x : r.subs.values())
+                    if ("running".equals(x.optString("status"))) any = true;
+            if (!any) {
+                subTicking = false;
+                return;
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+    static void jput(JSONObject o, String k, Object v) {
+        try {
+            o.put(k, v);
+        } catch (JSONException ignored) {
+        }
+    }
+    /** A `subagent` tool call of this run: becomes (or wakes) its card. False when it is not one to show. */
+    boolean subagentCall(ChatRun r, JSONObject part) {
+        JSONObject st = part.optJSONObject("state");
+        if (st == null || !st.optString("error").isEmpty())
+            return false;
+        JSONObject in = st.optJSONObject("input");
+        JSONObject md = st.optJSONObject("metadata");
+        JSONObject inner = md == null ? null : md.optJSONObject("metadata");
+        String sid = inner == null ? "" : inner.optString("sessionID");
+        if (sid.isEmpty() && in != null)
+            sid = in.optString("sessionID");
+        if (sid.isEmpty()) {
+            Matcher m = Pattern.compile("sessionID: (ses_[A-Za-z0-9]+)").matcher(st.optString("output"));
+            if (m.find())
+                sid = m.group(1);
+        }
+        if (sid.isEmpty())
+            return false;
+        String child = sid;
+        String desc = redact(r, in == null ? "" : in.optString("description", "")).trim();
+        String agent = in == null ? "" : in.optString("agent", "");
+        JSONObject tm = st.optJSONObject("time");
+        long t0 = tm == null ? System.currentTimeMillis() : tm.optLong("start", System.currentTimeMillis());
+        runOnUiThread(() -> subStarted(r, child, desc, agent, t0));
+        return true;
+    }
+    /** The conversation's message for one subagent (role "subagent", its record as JSON text). */
+    JSONObject subMessage(ChatRun r, String sid) {
+        JSONArray ms = msgs(r);
+        for (int i = ms.length() - 1; i >= 0; i--) {
+            JSONObject m = ms.optJSONObject(i);
+            if (m == null || !"subagent".equals(m.optString("role")))
+                continue;
+            try {
+                if (sid.equals(new JSONObject(m.optString("text")).optString("sid")))
+                    return m;
+            } catch (JSONException ignored) {
+            }
+        }
+        return null;
+    }
+    void subStarted(ChatRun r, String sid, String desc, String agent, long t0) {
+        JSONObject x = r.subs.get(sid);
+        if (x == null) {
+            JSONObject m = subMessage(r, sid); // a follow-up to a helper from an earlier turn
+            try {
+                x = m != null ? new JSONObject(m.optString("text")) : new JSONObject();
+            } catch (JSONException e) {
+                x = new JSONObject();
+            }
+            jput(x, "sid", sid);
+            jput(x, "dir", r.proj.stage.getAbsolutePath());
+            if (!desc.isEmpty() || !x.has("desc"))
+                jput(x, "desc", desc.isEmpty() ? "Helper" : desc);
+            if (!agent.isEmpty())
+                jput(x, "agent", agent);
+            r.subs.put(sid, x);
+            if (m == null) {
+                jput(x, "status", "running");
+                jput(x, "t0", t0);
+                put(r, "subagent", x.toString());
+                subTick(r);
+                if (shown(r))
+                    fillSubSlot();
+                return;
+            }
+        }
+        subUpdate(r, sid, y -> {
+            jput(y, "status", "running");
+            jput(y, "t0", t0);
+            y.remove("t1");
+        });
+    }
+    /** OpenCode's job update for a subagent: running, completed, error or cancelled. */
+    void subJob(ChatRun r, JSONObject info) {
+        String sid = info.optString("childSessionID", info.optString("id"));
+        if (sid.isEmpty())
+            return;
+        if (!r.subs.containsKey(sid))
+            subStarted(r, sid, redact(r, info.optString("description", info.optString("title", ""))),
+                    info.optString("agent", ""), info.optJSONObject("time") == null ? System.currentTimeMillis()
+                            : info.optJSONObject("time").optLong("started", System.currentTimeMillis()));
+        String status = info.optString("status", "running");
+        JSONObject tm = info.optJSONObject("time");
+        subUpdate(r, sid, x -> {
+            jput(x, "status", status.equals("completed") ? "done" : status.equals("error") ? "failed"
+                    : status.equals("cancelled") ? "stopped" : "running");
+            if (!status.equals("running"))
+                jput(x, "t1", tm == null ? System.currentTimeMillis() : tm.optLong("completed", System.currentTimeMillis()));
+            if (!info.optString("agent").isEmpty())
+                jput(x, "agent", info.optString("agent"));
+        });
+    }
+    void subUpdate(ChatRun r, String sid, java.util.function.Consumer<JSONObject> change) {
+        JSONObject x = r.subs.get(sid);
+        if (x == null)
+            return;
+        change.accept(x);
+        JSONObject m = subMessage(r, sid);
+        if (m != null)
+            jput(m, "text", x.toString());
+        if (shown(r)) {
+            Runnable f = subCards.get(sid);
+            if (f != null)
+                f.run();
+            fillSubSlot();
+        }
+        subTick(r);
+    }
+    void subTick(ChatRun r) {
+        if (shown(r) && !subTicking) {
+            subTicking = true;
+            ui.postDelayed(subTicker, 1000);
+        }
+    }
+    /** The run ended: its helpers delivered (the turn waits for them) or were stopped with it. */
+    void settleSubagents(ChatRun r) {
+        if (r.subs.isEmpty())
+            return;
+        boolean stopped = r.engine != null && r.engine.isCancelled();
+        for (String sid : new ArrayList<>(r.subs.keySet()))
+            if ("running".equals(r.subs.get(sid).optString("status")))
+                subUpdate(r, sid, x -> {
+                    jput(x, "status", stopped ? "stopped" : "done");
+                    jput(x, "t1", System.currentTimeMillis());
+                });
+        if (shown(r))
+            ui.post(this::fillSubSlot);
+    }
+    void stopSubagents(ChatRun r) {
+        List<String> live = new ArrayList<>();
+        for (Map.Entry<String, JSONObject> e : r.subs.entrySet())
+            if ("running".equals(e.getValue().optString("status")))
+                live.add(e.getKey());
+        if (live.isEmpty())
+            return;
+        File dir = r.proj.stage;
+        new Thread(() -> {
+            for (String sid : live) Engine.stopSession(dir, sid);
+        }, "owl-substop").start();
+    }
+    /** The live record of a subagent in any running conversation, or null when none of them has it. */
+    JSONObject liveSub(String sid) {
+        for (ChatRun r : runs.values()) {
+            JSONObject x = r.subs.get(sid);
+            if (x != null)
+                return x;
+        }
+        return null;
+    }
+    ChatRun runOfSub(String sid) {
+        for (ChatRun r : runs.values())
+            if (r.subs.containsKey(sid))
+                return r;
+        return null;
+    }
+    String subLine(JSONObject x) {
+        String st = x.optString("status", "running");
+        long t0 = x.optLong("t0", 0), t1 = x.optLong("t1", 0);
+        String took = t0 > 0 ? duration(Math.max(0, (t1 > 0 ? t1 : System.currentTimeMillis()) - t0)) : "";
+        if (st.equals("running")) {
+            String step = x.optString("step", "");
+            return "Working" + (took.isEmpty() ? "" : " · " + took) + (step.isEmpty() ? "" : " · " + step);
+        }
+        String word = st.equals("done") ? "Done" : st.equals("failed") ? "Failed" : "Stopped";
+        return word + (took.isEmpty() ? "" : " · " + took);
+    }
+    /** One subagent in the conversation: its name, what it is doing now, and tap to open its own conversation. */
+    View subCard(String json) {
+        JSONObject saved;
+        try {
+            saved = new JSONObject(json);
+        } catch (JSONException e) {
+            return new View(this);
+        }
+        String sid = saved.optString("sid");
+        LinearLayout card = row();
+        card.setBackground(bg(ELEVATED, 14, LINE));
+        pad(card, 12, 9);
+        card.addView(ag("fork", LINK, 16), lp(20, 36));
+        gap(card, 10);
+        LinearLayout text = col();
+        TextView name = label(saved.optString("desc", "Helper"), ts(14), TEXT);
+        name.setTypeface(medium());
+        oneLine(name);
+        text.addView(name);
+        TextView line = label("", ts(12.5f), MUTED);
+        oneLine(line);
+        text.addView(line);
+        card.addView(text, weight(0, W));
+        gap(card, 8);
+        card.addView(ag("right", DIM, 16), lp(18, 36));
+        Runnable draw = () -> {
+            JSONObject x = liveSub(sid);
+            if (x == null) {
+                x = saved;
+                if ("running".equals(x.optString("status"))) { // the app closed while it worked
+                    x = new JSONObject();
+                    try {
+                        x = new JSONObject(saved.toString());
+                    } catch (JSONException ignored) {
+                    }
+                    jput(x, "status", "stopped");
+                }
+            }
+            name.setText(x.optString("desc", "Helper"));
+            line.setText(subLine(x));
+            line.setTextColor("failed".equals(x.optString("status")) ? RED : MUTED);
+        };
+        draw.run();
+        subCards.put(sid, draw);
+        press(card, 0, 14, 0, () -> openSubagent(sid, saved.optString("dir", project == null ? "" : project.stage.getAbsolutePath()),
+                saved.optString("desc", "Helper")));
+        return card;
+    }
+    /** Above the composer while helpers work: "2 subagents working", tap to see them. */
+    void fillSubSlot() {
+        if (subSlot == null)
+            return;
+        subSlot.removeAllViews();
+        ChatRun r = shownRun;
+        if (r == null || tab != AGENT)
+            return;
+        List<JSONObject> live = new ArrayList<>();
+        for (JSONObject x : r.subs.values())
+            if ("running".equals(x.optString("status")))
+                live.add(x);
+        if (live.isEmpty())
+            return;
+        LinearLayout pill = row();
+        pill.setBackground(bg(ELEVATED, 18, STRONG_LINE));
+        pad(pill, 12, 0);
+        pill.addView(ag("fork", LINK, 15), lp(18, 34));
+        gap(pill, 8);
+        TextView t = label(live.size() == 1 ? "1 subagent working · " + live.get(0).optString("desc", "")
+                : live.size() + " subagents working", ts(13), TEXT);
+        oneLine(t);
+        pill.addView(t, weight(0, W));
+        gap(pill, 8);
+        pill.addView(label("View", ts(13), LINK));
+        press(pill, 0, 18, 0, () -> {
+            if (live.size() == 1) {
+                JSONObject x = live.get(0);
+                openSubagent(x.optString("sid"), x.optString("dir"), x.optString("desc", "Helper"));
+                return;
+            }
+            LinearLayout list = col();
+            Dialog[] box = {null};
+            for (JSONObject x : live)
+                list.addView(item("fork", x.optString("desc", "Helper"), TEXT, () -> {
+                    if (box[0] != null) box[0].dismiss();
+                    openSubagent(x.optString("sid"), x.optString("dir"), x.optString("desc", "Helper"));
+                }));
+            box[0] = sheet("Subagents", list);
+            box[0].show();
+        });
+        subSlot.addView(pill, margin(F, 36, 0, 0, 0, 6));
+    }
+    /** A subagent's own conversation, live while it works, with Stop. */
+    void openSubagent(String sid, String dirPath, String desc) {
+        JSONObject x0 = liveSub(sid);
+        String agent = x0 == null ? "" : x0.optString("agent", "");
+        Page pg = page(desc, agent.isEmpty() ? "Subagent" : capitalize(agent) + " subagent");
+        LinearLayout head = row();
+        TextView status = label("", ts(13), MUTED);
+        head.addView(status, weight(0, W));
+        TextView stop = label("Stop", ts(13.5f), RED);
+        head.addView(stop, lp(W, 36));
+        pg.content.addView(head, lp(F, 36));
+        gap(pg.content, 8);
+        LinearLayout list = col();
+        pg.content.addView(list, lp(F, W));
+        File dir = new File(dirPath.isEmpty() && project != null ? project.stage.getAbsolutePath() : dirPath);
+        boolean[] open = {true};
+        int[] shownCount = {-1};
+        press(stop, 0, 10, 0, () -> {
+            ChatRun r = runOfSub(sid);
+            new Thread(() -> Engine.stopSession(dir, sid), "owl-substop").start();
+            if (r != null)
+                subUpdate(r, sid, y -> {
+                    jput(y, "status", "stopped");
+                    jput(y, "t1", System.currentTimeMillis());
+                });
+        });
+        Runnable[] load = {null};
+        load[0] = () -> new Thread(() -> {
+            JSONArray data = Engine.sessionMessages(dir, sid);
+            runOnUiThread(() -> {
+                if (!open[0])
+                    return;
+                JSONObject x = liveSub(sid);
+                boolean live = x != null && "running".equals(x.optString("status"));
+                status.setText(x == null ? "" : subLine(x));
+                stop.setVisibility(live ? View.VISIBLE : View.GONE);
+                if (data == null) {
+                    if (shownCount[0] < 0) {
+                        list.removeAllViews();
+                        list.addView(label("Its conversation can\u2019t be read right now. It shows up here while the "
+                                + "agent is running.", ts(13.5f), MUTED));
+                    }
+                } else if (data.length() != shownCount[0]) {
+                    shownCount[0] = data.length();
+                    list.removeAllViews();
+                    for (int i = data.length() - 1; i >= 0; i--) subItem(list, data.optJSONObject(i));
+                }
+                if (live)
+                    ui.postDelayed(load[0], 1500);
+            });
+        }, "owl-subread").start();
+        load[0].run();
+        pg.dialog.setOnDismissListener(d -> open[0] = false);
+        pg.dialog.show();
+    }
+    /** One message of a subagent's conversation (OpenCode v2 message). */
+    void subItem(LinearLayout list, JSONObject m) {
+        if (m == null)
+            return;
+        String type = m.optString("type");
+        if (type.equals("user") || type.equals("synthetic")) {
+            String t = m.optString("text", "").replaceFirst("^You are a subagent spawned by another session\\.\\s*", "").trim();
+            if (t.isEmpty())
+                return;
+            LinearLayout box = col();
+            box.setBackground(bg(ELEVATED, 14, LINE));
+            pad(box, 12, 9);
+            box.addView(caps(type.equals("user") ? "Task" : "Update"));
+            gap(box, 4);
+            TextView v = label(redact(t), ts(13.5f), TEXT);
+            v.setTextIsSelectable(true);
+            box.addView(v);
+            list.addView(box, margin(F, W, 0, 4, 0, 8));
+            return;
+        }
+        if (!type.equals("assistant"))
+            return;
+        JSONArray content = m.optJSONArray("content");
+        for (int i = 0; content != null && i < content.length(); i++) {
+            JSONObject c = content.optJSONObject(i);
+            if (c == null)
+                continue;
+            String ct = c.optString("type");
+            if (ct.equals("text")) {
+                LinearLayout box = col();
+                prose(box, redact(c.optString("text")), false, false);
+                list.addView(box, margin(F, W, 0, 2, 0, 6));
+            } else if (ct.equals("reasoning")) {
+                String t = c.optString("text").trim();
+                if (!t.isEmpty())
+                    list.addView(thoughtRow("0\n" + redact(t)), margin(F, W, 0, 2, 0, 4));
+            } else if (ct.startsWith("tool")) {
+                JSONObject st = c.optJSONObject("state");
+                JSONObject in = c.optJSONObject("input");
+                if (in == null && st != null)
+                    in = st.optJSONObject("input");
+                String tool = c.optString("name", c.optString("tool", "tool"));
+                String target = in == null ? ""
+                        : in.optString("command", in.optString("filePath", in.optString("path",
+                                in.optString("pattern", in.optString("url", in.optString("query", ""))))));
+                String out = st == null ? c.optString("output", "") : st.optString("output", "");
+                if (!(tool.equals("shell") || tool.equals("bash")))
+                    out = "";
+                if (out.length() > 1800)
+                    out = out.substring(0, 1800) + "\u2026";
+                list.addView(toolView(redact(tool + "  " + target + (out.isEmpty() ? "" : "\n" + out))),
+                        margin(F, W, 0, 1, 0, 1));
+            }
+        }
     }
     /** Writes a run's conversation to its file (from the screen's fields when it is the one on screen). */
     void saveRun(ChatRun r) {
@@ -2628,6 +3027,9 @@ public final class MainActivity extends Workspace {
         }
         coSlot = col();
         bottom.addView(coSlot, margin(F, W, 4, 0, 4, 6));
+        subSlot = col();
+        bottom.addView(subSlot, margin(F, W, 4, 0, 4, 0));
+        fillSubSlot();
         if (editing()) {
             View eb = editBar();
             bottom.addView(eb, margin(F, 36, 4, 0, 4, 6));
@@ -3822,6 +4224,7 @@ public final class MainActivity extends Workspace {
             if (((View) l[0]).getParent() != null)
                 ((ViewGroup) ((View) l[0]).getParent()).removeView((View) l[0]);
         liveTools.clear();
+        subCards.clear();
         for (View card : codeCards.values())
             if (card.getParent() != null)
                 ((ViewGroup) card.getParent()).removeView(card);
@@ -4075,6 +4478,10 @@ public final class MainActivity extends Workspace {
         }
         if (role.equals("automation")) {
             addToStream(AutomationsScreen.inline(this, text), margin(F, W, 0, 6, 0, 8));
+            return;
+        }
+        if (role.equals("subagent")) {
+            addToStream(subCard(text), margin(F, W, 0, 4, 0, 6));
             return;
         }
         if (role.equals("compact")) {
@@ -7514,6 +7921,21 @@ public final class MainActivity extends Workspace {
                                                 VoiceCall.active.onText(answer);
                                         });
                                     }
+                                } else if ("tool_use".equals(type) && part != null && "subagent".equals(part.optString("tool"))
+                                        && subagentCall(r, part)) {
+                                    // shown as its own live card (subCard), not as a tool row
+                                } else if ("subagent_job".equals(type)) {
+                                    JSONObject info = event.optJSONObject("info");
+                                    if (info != null)
+                                        runOnUiThread(() -> subJob(r, info));
+                                } else if ("subagent_step".equals(type)) {
+                                    JSONObject in = event.optJSONObject("input");
+                                    String tool = event.optString("tool"), child = event.optString("sessionID");
+                                    String target = in == null ? ""
+                                            : in.optString("command", in.optString("filePath", in.optString("path",
+                                                    in.optString("pattern", in.optString("url", in.optString("query", ""))))));
+                                    String step = redact(r, progressLine(tool, tool + "  " + target));
+                                    runOnUiThread(() -> subUpdate(r, child, x -> jput(x, "step", step)));
                                 } else if ("tool_use".equals(type) && part != null) {
                                     JSONObject state = part.optJSONObject("state");
                                     String path = "", error = "", rawPath = "";

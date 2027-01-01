@@ -182,6 +182,13 @@ final class Engine {
         return w;
     }
     void stop(Process p) {
+        Object[] remote = REMOTE.remove(p);
+        if (remote != null) { // a client of a warm server: the session keeps going there unless it is told to stop
+            Warm w = (Warm) remote[0];
+            File dir = (File) remote[1];
+            String sid = ((String[]) remote[2])[0];
+            new Thread(() -> abort(w, dir, sid), "owl-abort").start();
+        }
         // Kill the whole tree: a tool's child (a shell waiting on su, a server) can hold the output pipe open, and
         // then the run never sees end-of-stream and stays on "Stopping…".
         int pid = pidOf(p);
@@ -671,7 +678,7 @@ final class Engine {
             try {
                 java.net.HttpURLConnection c = http(w, "GET", "/api/event?types=session.tool.input.started"
                         + "&types=session.tool.called&types=session.tool.progress&types=session.tool.success"
-                        + "&types=session.tool.failed", dir);
+                        + "&types=session.tool.failed&types=experimental.job.updated", dir);
                 c.setReadTimeout(0);
                 c.setRequestProperty("Accept", "text/event-stream");
                 synchronized (done) {
@@ -679,15 +686,36 @@ final class Engine {
                     hold[0] = c;
                 }
                 Map<String, JSONObject> calls = new HashMap<>();
+                java.util.Set<String> children = new java.util.HashSet<>();
                 try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
                     for (String line; (line = in.readLine()) != null && !done[0];) {
-                        if (!line.startsWith("data:") || !line.contains("session.tool.")) continue;
+                        if (!line.startsWith("data:")
+                                || !(line.contains("session.tool.") || line.contains("experimental.job.updated")))
+                            continue;
                         try {
                             JSONObject e = new JSONObject(line.substring(5).trim());
                             String type = e.optString("type");
                             JSONObject d = e.optJSONObject("data");
                             if (d == null) continue;
+                            if (type.equals("experimental.job.updated")) {
+                                // a background subagent of this run started, finished, failed or was stopped
+                                JSONObject info = d.optJSONObject("info");
+                                if (info == null || !"subagent".equals(info.optString("kind"))) continue;
+                                if (sid[0] == null || !sid[0].equals(info.optString("sessionID"))) continue;
+                                String child = info.optString("childSessionID", info.optString("id"));
+                                if (!child.isEmpty()) children.add(child);
+                                sink.accept(new JSONObject().put("type", "subagent_job").put("info", info).toString());
+                                continue;
+                            }
                             String s = d.optString("sessionID");
+                            if (!s.isEmpty() && children.contains(s)) {
+                                // what a subagent is doing right now (its tool calls), for its live row
+                                if (type.equals("session.tool.called") && d.optJSONObject("input") != null)
+                                    sink.accept(new JSONObject().put("type", "subagent_step").put("sessionID", s)
+                                            .put("tool", d.optString("name", "tool"))
+                                            .put("input", d.optJSONObject("input")).toString());
+                                continue;
+                            }
                             // several conversations can share this server: only this run's session (known from
                             // its first event, before any tool runs)
                             if (sid[0] == null || sid[0].isEmpty() || (!s.isEmpty() && !sid[0].equals(s))) continue;
@@ -851,6 +879,44 @@ final class Engine {
         } catch (Exception ignored) {
         }
     }
+    /** Any running server (they share one database), for reading a subagent's conversation. */
+    private static Warm anyWarm() {
+        synchronized (WARM) {
+            Warm best = null;
+            for (Warm w : WARM.values())
+                if (w.proc != null && w.proc.isAlive() && w.port != 0 && (best == null || w.users > best.users))
+                    best = w;
+            return best;
+        }
+    }
+    /**
+     * A subagent's conversation (OpenCode v2 messages, newest first), or null when no server is up to ask. Used
+     * by the subagent view in the chat.
+     */
+    static JSONArray sessionMessages(File dir, String session) {
+        Warm w = anyWarm();
+        if (w == null || session == null || session.isEmpty()) return null;
+        try {
+            java.net.HttpURLConnection c = http(w, "GET", "/api/session/" + session + "/message?limit=200", dir);
+            try {
+                if (c.getResponseCode() != 200) return null;
+                StringBuilder b = new StringBuilder();
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                    for (String l; (l = in.readLine()) != null;) b.append(l).append('\n');
+                }
+                return new JSONObject(b.toString()).optJSONArray("data");
+            } finally {
+                c.disconnect();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+    /** Stops one subagent (its child session) on whichever server runs it. */
+    static void stopSession(File dir, String session) {
+        Warm w = anyWarm();
+        if (w != null) abort(w, dir, session);
+    }
     /** Stopping a run on a shared server: the session keeps going there unless it is told to stop. */
     private static void abort(Warm w, File dir, String session) {
         if (session == null || session.isEmpty()) return;
@@ -925,9 +991,72 @@ final class Engine {
             java.util.concurrent.atomic.AtomicReference<Process> handle, int seconds) throws Exception {
         ProcessBuilder pb = build(cwd, settings, prompt, session == null ? "" : session, plan, policy, brain);
         pb.environment().put("POCKET_INTERACTIVE", "1");
+        // Co mode members talk to a warm `opencode serve` too (one per configuration, shared by every member with
+        // that model), instead of booting OpenCode and reconnecting every MCP server on each turn
+        Warm w = Prefs.bool("engine.warm", true) ? warm(pb) : null;
+        if (w == null)
+            return runOn(pb, null, session, approve, sink, handle, seconds);
+        synchronized (WARM) {
+            w.users++;
+        }
+        boolean[] heard = {false};
+        try {
+            return runOn(via(pb, w), w, session, approve, line -> {
+                if (line.startsWith("{") && line.contains("\"sessionID\":\"ses_")) heard[0] = true;
+                sink.accept(line);
+            }, handle, seconds);
+        } catch (IOException e) {
+            // the warm server was gone or broken before anything happened: this turn the old way
+            if (heard[0] || handle.get() == null || w.proc.isAlive() && !String.valueOf(e.getMessage()).contains("UnexpectedStatus"))
+                throw e;
+            drop(w);
+            return runOn(pb, null, session, approve, sink, handle, seconds);
+        } finally {
+            synchronized (WARM) {
+                w.users--;
+                w.used = System.currentTimeMillis();
+            }
+        }
+    }
+    /** The same run as a client of a warm server. */
+    private static ProcessBuilder via(ProcessBuilder pb, Warm w) {
+        List<String> cmd = new ArrayList<>(pb.command());
+        int at = cmd.indexOf("--standalone");
+        cmd.set(at, "--server");
+        cmd.add(at + 1, "http://127.0.0.1:" + w.port);
+        ProcessBuilder via = new ProcessBuilder(cmd).directory(pb.directory()).redirectErrorStream(true);
+        via.environment().clear();
+        via.environment().putAll(pb.environment());
+        via.environment().put("OPENCODE_SERVER_PASSWORD", w.pass);
+        return via;
+    }
+    /** Runs on a warm server: process → {server, directory, session}, so stopping the process stops the session. */
+    private static final Map<Process, Object[]> REMOTE = new java.util.concurrent.ConcurrentHashMap<>();
+    private List<String> runOn(ProcessBuilder pb, Warm w, String session,
+            java.util.function.Predicate<JSONObject> approve, Consumer<String> sink,
+            java.util.concurrent.atomic.AtomicReference<Process> handle, int seconds) throws Exception {
         Process p = pb.start();
         steerOpen(p);
         handle.set(p);
+        String[] sid = {session == null ? "" : session};
+        if (w != null)
+            REMOTE.put(p, new Object[] {w, pb.directory(), sid});
+        Consumer<String> outer = sink;
+        sink = line -> {
+            if (w != null && line.startsWith("{")) {
+                int i = line.indexOf("\"sessionID\":\"ses_");
+                if (i >= 0) sid[0] = line.substring(i + 13, line.indexOf('"', i + 13));
+            }
+            outer.accept(line);
+        };
+        try {
+            return runLoop(p, approve, sink, handle, seconds);
+        } finally {
+            REMOTE.remove(p);
+        }
+    }
+    private List<String> runLoop(Process p, java.util.function.Predicate<JSONObject> approve, Consumer<String> sink,
+            java.util.concurrent.atomic.AtomicReference<Process> handle, int seconds) throws Exception {
         Watch watchdog = watch(p, seconds);
         StringBuilder last = new StringBuilder();
         List<String> unsteered = new ArrayList<>();
@@ -1000,6 +1129,12 @@ final class Engine {
                                   .put(rule("webfetch", "ask"))
                                   .put(rule("websearch", "ask"))
                                   .put(rule("shell", plan ? "deny" : "ask"));
+        if (Prefs.bool(Prefs.SUBAGENTS, true)) {
+            // Agy-style helpers: OpenCode's own background subagents (child sessions in this same process, run in
+            // parallel, inheriting these rules) and `wait` for their results
+            rules.put(rule("subagent", "allow"));
+            rules.put(rule("wait", "allow"));
+        }
         for (String pattern : new String[] {"*.env", "*.env.*", "*.pem", "*.key"})
             rules.put(rule("read", "deny").put("resource", pattern));
         if (policy != null) {
