@@ -328,6 +328,7 @@ final class CoMode implements CoView.Source {
             plan = json(reply);
         }
         coord.status = "waiting";
+        coord.activity = "Waiting for reports";
         if (stopped)
             throw new java.io.IOException("Stopped");
         return plan;
@@ -339,8 +340,8 @@ final class CoMode implements CoView.Source {
         for (Member m : snapshot())
             if (m.role.equals("worker") && !m.offTask)
                 names.add(m.name);
-        say("**Plan:** " + (names.size() == 1 ? "1 co-worker — " : names.size() + " co-workers — ")
-                + String.join(", ", names) + ". @verifier checks each part as soon as it's done. Working…");
+        // no "Plan:" line in the chat: the Co mode card lists the team live (like Antigravity's swarm, the chat
+        // gets the coordinator's report, the chatter stays on the board)
         phase = "Working";
         round = 1;
         for (Member m : snapshot())
@@ -468,7 +469,6 @@ final class CoMode implements CoView.Source {
             if (open.isEmpty() && userAssignedAt <= lastVerifiedPost()) {
                 verified = true;
                 verifiedAt = round;
-                say("✅ Verifier approved every part (round " + round + ").");
                 break;
             }
             // Verification of what is still open
@@ -503,15 +503,9 @@ final class CoMode implements CoView.Source {
             if (ok) {
                 verified = true;
                 verifiedAt = round;
-                say("✅ Verifier approved (round " + round + "): " + clip(firstLine(stripMentions(verdict.text))
-                        .replaceFirst("(?i)^verified:?\\s*", ""), 140));
                 break;
             }
-            say(verdict == null ? "The verifier did not report back in round " + round + "."
-                                : "🔎 Verifier found issues (round " + round + "): "
-                            + clip(firstLine(stripMentions(verdict.text)).replaceFirst("(?i)^issues:?\\s*", ""), 160));
             if (round >= maxRounds) {
-                say("Reached the round limit (" + maxRounds + "). Wrapping up with what we have.");
                 break;
             }
             // Coordinator review → reassign
@@ -522,6 +516,7 @@ final class CoMode implements CoView.Source {
                                             .replace("{POSTS}", boardSince(lastSeen)).replace("{MEMBERS}", memberSummary()),
                     true, false);
             coord.status = "waiting";
+            coord.activity = "Waiting for reports";
             synchronized (lock) {
                 lastSeen = posts.size();
             }
@@ -529,10 +524,7 @@ final class CoMode implements CoView.Source {
                 break;
             JSONObject review = json(rv);
             String update = review == null ? "" : review.optString("message", "").trim();
-            if (!update.isEmpty())
-                say("Round " + (round + 1) + ": " + clip(firstLine(update), 180));
             if (review != null && review.optBoolean("done", false)) {
-                say("I consider the task complete even without a final approval.");
                 break;
             }
             round++;
@@ -584,6 +576,7 @@ final class CoMode implements CoView.Source {
                                                 .replace("{BOARD}", clip(boardText(taskStart), 24000)).replace("{TASK}", task),
                     true, false);
             coord.status = "waiting";
+            coord.activity = "Waiting for reports";
             if (stopped)
                 throw new java.io.IOException("Stopped");
             if (report.trim().isEmpty() || json(report) != null && report.trim().startsWith("{"))
@@ -1019,19 +1012,9 @@ final class CoMode implements CoView.Source {
         deliverLive(p);
         // Short progress lines in the chat; the full report is on the board / live view.
         Member author = member(from);
-        for (String w : approved)
-            say("✓ verifier approved @" + w);
+        // progress and approvals stay on the board and in the Co mode card; the chat only hears a stall
         if (!mid && author != null && live && (p.to.contains("coordinator") || report)) {
-            if (author.role.equals("worker") && author.error.isEmpty())
-            {
-                String line = progressLine(from, p.text);
-                String key = line.replaceFirst(" · .*$", "");
-                if (!key.equals(saidProgress.get(from))) {
-                    saidProgress.put(from, key);
-                    say(line);
-                }
-            }
-            else if (author.role.equals("monitor"))
+            if (author.role.equals("monitor"))
                 say("⚠ " + clip(firstLine(stripMentions(p.text)).replaceFirst("^Co-worker ", ""), 120));
         }
         if (System.currentTimeMillis() - lastSaveMs > 1500)
@@ -1121,8 +1104,10 @@ final class CoMode implements CoView.Source {
                                         .replace("{MEMBERS}", memberSummary()),
                 true, false);
         synchronized (lock) {
-            if (coord.status.equals("thinking") || coord.status.equals("tool"))
+            if (coord.status.equals("thinking") || coord.status.equals("tool")) {
                 coord.status = "waiting";
+                coord.activity = "Waiting for reports";
+            }
         }
         if (stopped)
             return;
@@ -1370,7 +1355,9 @@ final class CoMode implements CoView.Source {
                                     synchronized (lock) {
                                         m.log.add(new Entry("text", clip(a.redact(t), 8000)));
                                         m.status = "thinking";
-                                        m.activity = firstLine(stripMentions(t));
+                                        m.activity = t.startsWith("{") || t.startsWith("```")
+                                                ? (m.role.equals("coordinator") ? "Planning the team" : "Working")
+                                                : firstLine(stripMentions(t));
                                     }
                                 }
                             } else if ("reasoning".equals(type) && part != null) {
@@ -1409,7 +1396,8 @@ final class CoMode implements CoView.Source {
                                 String err = st == null ? "" : st.optString("error", "").trim();
                                 synchronized (lock) {
                                     m.status = "tool";
-                                    m.activity = MainActivity.capitalize(tool) + (what.isEmpty() ? "" : " " + firstLine(what));
+                                    m.activity = tool.startsWith("browser_") ? MainActivity.browserVerb(tool, false)
+                                            : a.progressLine(tool, tool + "  " + firstLine(what)).replaceFirst(" $", "");
                                     m.log.add(new Entry("tool", tool + "\t" + clip(what, 600) + "\t"
                                                     + clip(a.redact(err.isEmpty() ? out : "Error: " + err), 900)));
                                 }
@@ -1998,8 +1986,6 @@ final class CoMode implements CoView.Source {
             return (tasks.size() > 1 ? "Task " + tasks.size() + " · " : "") + (outcome.equals("verified") ? "Verified" : outcome.equals("answered") ? "Answered"
                     : outcome.equals("stopped") ? "Stopped" : "Finished") + " · " + elapsed();
         StringBuilder b = new StringBuilder(tasks.size() > 1 ? "Task " + tasks.size() + " · " + phase : phase);
-        if (round > 0)
-            b.append(" · round ").append(round).append("/").append(maxRounds);
         if (w > 0)
             b.append(" · ").append(w).append(" working");
         if (failed > 0)
