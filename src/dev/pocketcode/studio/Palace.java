@@ -114,6 +114,19 @@ final class Palace {
         });
     }
 
+    /** A finished exchange already laid out as "User: … Assistant: …", filed off the main thread. */
+    static void saveText(Context c, String project, String chatTitle, String chat, String text) {
+        if (!MemoryStore.enabled(c) || text == null || text.trim().isEmpty()) return;
+        Context app = c.getApplicationContext();
+        WORK.execute(() -> {
+            try {
+                add(app, project, chatTitle, chat, "turn", "", text);
+                embedPending(app);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     /** Stores text (split into overlapping chunks when long); returns the first drawer's id. */
     static long add(Context c, String wing, String room, String chat, String kind, String agent, String text) {
         text = redact(text == null ? "" : text.trim());

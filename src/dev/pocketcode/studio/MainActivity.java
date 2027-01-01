@@ -2288,6 +2288,7 @@ public final class MainActivity extends Workspace {
             File dir = new File(new File(projects, projectName), "chats");
             new File(dir, file).delete();
             Palace.forgetChat(this, file);
+            getSharedPreferences("palace_marks", MODE_PRIVATE).edit().remove(projectName + "/" + file).apply();
             Project.erase(Artifacts.brain(dir, file));
             // Co / swarm state folders of this chat ("<chat>-<run>.co") go with it.
             String base = file.endsWith(".json") ? file.substring(0, file.length() - 5) : file;
@@ -7701,21 +7702,36 @@ public final class MainActivity extends Workspace {
     }
     static final String STOPPED = "\u0000stopped";
     /** Files the finished turn (last user message + the replies after it, verbatim) in the memory palace. */
+    /** Files everything said since the last filed point of this chat (every user message, including ones sent while the
+     *  agent was still working, and every reply, verbatim) in the memory palace. Runs after any end of a run, stopped or
+     *  failed too, so nothing the user said is lost. */
     void palaceTurn(JSONArray msgs, String proj, String title, String chat) {
         try {
-            int u = -1;
-            for (int i = msgs.length() - 1; i >= 0; i--) {
-                JSONObject o = msgs.optJSONObject(i);
-                if (o != null && "user".equals(o.optString("role"))) { u = i; break; }
+            android.content.SharedPreferences marks = getSharedPreferences("palace_marks", MODE_PRIVATE);
+            String key = proj + "/" + chat;
+            int n = msgs.length(), from = marks.getInt(key, -1);
+            if (from < 0) from = 0; // first time for this chat: file the whole conversation so far
+            else if (from > n) { // the chat was cut back (edit / retry): file from its last user message
+                from = 0;
+                for (int i = n - 1; i >= 0; i--) {
+                    JSONObject o = msgs.optJSONObject(i);
+                    if (o != null && "user".equals(o.optString("role"))) { from = i; break; }
+                }
             }
-            if (u < 0) return;
-            StringBuilder reply = new StringBuilder();
-            for (int i = u + 1; i < msgs.length(); i++) {
+            StringBuilder text = new StringBuilder();
+            String last = "";
+            for (int i = from; i < n; i++) {
                 JSONObject o = msgs.optJSONObject(i);
-                if (o != null && "assistant".equals(o.optString("role")) && !o.optString("text").trim().isEmpty())
-                    reply.append(reply.length() > 0 ? "\n\n" : "").append(o.optString("text").trim());
+                if (o == null) continue;
+                String role = o.optString("role"), t = o.optString("text").trim();
+                if (t.isEmpty() || !(role.equals("user") || role.equals("assistant"))) continue;
+                String who = role.equals("user") ? "User" : "Assistant";
+                if (who.equals(last)) text.append("\n\n").append(t);
+                else text.append(text.length() > 0 ? "\n\n" : "").append(who).append(": ").append(t);
+                last = who;
             }
-            Palace.saveTurn(this, proj, title, chat, msgs.optJSONObject(u).optString("text"), reply.toString());
+            marks.edit().putInt(key, n).apply();
+            if (text.length() > 0) Palace.saveText(this, proj, title, chat, text.toString());
         } catch (Exception ignored) {
         }
     }
@@ -7770,7 +7786,7 @@ public final class MainActivity extends Workspace {
         if (problemText.isEmpty())
             autoTitle(runProject, runChat);
         Meta m = meta(new File(new File(new File(projects, runProject), "chats"), runChat));
-        if (problemText.isEmpty() && !r.automation && !r.kind.equals("co"))
+        if (!r.automation && !r.kind.equals("co"))
             palaceTurn(same ? messages : r.messages, runProject, m.title, runChat);
         if (!automationFinished(runProject, runChat, !problemText.isEmpty() && !STOPPED.equals(problemText),
                     STOPPED.equals(problemText) ? "Stopped" : problemText))

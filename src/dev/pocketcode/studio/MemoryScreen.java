@@ -89,7 +89,7 @@ final class MemoryScreen {
             String st = Palace.modelState;
             boolean ready = Palace.Embedder.ready(a);
             info.setText("Every finished chat turn is kept word for word, by project and chat, so the agent can look "
-                    + "back at earlier work. " + (n == 0 ? "Nothing stored yet." : n + (n == 1 ? " piece" : " pieces") + " stored.")
+                    + "back at earlier work. Deleting a chat removes it here too. " + (n == 0 ? "Nothing stored yet." : n + (n == 1 ? " piece" : " pieces") + " stored.")
                     + "\nSearch: " + (ready ? "smart search on (on this phone, nothing sent)"
                             : st.equals("downloading") ? "downloading smart search (23 MB)\u2026"
                             : st.isEmpty() || st.startsWith("waiting") ? "keywords only (smart search downloads on Wi-Fi)" : st));
