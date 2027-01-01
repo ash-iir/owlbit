@@ -37,6 +37,9 @@ final class CoMode implements CoView.Source {
             + "- Only do the work your brief says you own. Never edit files another member owns; ask on the board.\n"
             + "- End every report with one status line: `RESULT: DONE`, `RESULT: BLOCKED <what you need>` or "
             + "`RESULT: FAILED <why>`.\n"
+            + "- Live status: your FIRST tool call of every turn is `owlbit_status` with what you are about to do in 3-8 "
+            + "words of your own, in the user's language (e.g. `Checking the Web UI logs`). Call it again whenever your "
+            + "step changes (not for every command). The user sees this line instead of raw commands.\n"
             + "- When you are done, end your turn. You sleep without using tokens and are woken when a post mentions you.\n"
             + "- Mid-turn posts: to ask a peer or share a finding WITHOUT ending your turn, create a new file "
             + "`{OUTBOX}/<your-name>.<number>.md` (the write tool; its content is the post, starting with @mentions) or "
@@ -96,7 +99,7 @@ final class CoMode implements CoView.Source {
             + "Co-workers you do not name stay idle for this task. The @verifier and @monitor stay as they are.\n\n"
             + "{RULES}";
 
-    static final String REVIEW_PROMPT = "You are the coordinator of Co mode \"{TITLE}\" (round {ROUND} of {MAX}).\n\n"
+    static final String REVIEW_PROMPT = "You are the coordinator of Co mode \"{TITLE}\".\n\n"
             + "Task from the user:\n{TASK}\n\nNew posts on the board since your last look:\n\n{POSTS}\n"
             + "Co-workers and their state:\n{MEMBERS}\n"
             + "The verifier has NOT approved yet. Decide what happens next: re-assign failed or incomplete work, fix what "
@@ -161,6 +164,8 @@ final class CoMode implements CoView.Source {
         /** The verifier approved this co-worker's latest report; fixCycles counts ISSUES sent back to it. */
         boolean verified;
         int fixCycles;
+        /** Changed files in this task (edit/write/patch tools or a writing shell command); only then the verifier runs. */
+        boolean edited;
         /** Restored after an app restart while this member was mid-turn: its next turn continues that work. */
         boolean nudge;
         final List<Entry> log = new ArrayList<>();
@@ -208,7 +213,7 @@ final class CoMode implements CoView.Source {
     volatile boolean live = true, stopped;
     final long started = System.currentTimeMillis();
     long ended = 0;
-    int round = 0, maxRounds, totalTurns = 0, verifiedAt = -1, verdictPost = 0, lastSeen = 0;
+    int round = 0, idleReviews = 0, totalTurns = 0, verifiedAt = -1, verdictPost = 0, lastSeen = 0;
     boolean verified;
     final Object lock = new Object();
     /** Serializes coordinator turns (loop thread and user-message replies share its OpenCode session). */
@@ -221,6 +226,30 @@ final class CoMode implements CoView.Source {
     int taskStart = 0;
     static final int MAX_STEERS_PER_TURN = 8, PEER_WAKES_PER_ROUND = 2, MAX_FIX_CYCLES = 3;
     volatile boolean closing;
+    /** The verifier took part in this task (some co-worker changed files). */
+    boolean verifierRan;
+    /** Last read-only report, which counts as checked (it carries its own evidence). */
+    int selfVerifiedPost;
+    /** Shell commands that change files: redirection into a file, in-place edits, moves, deletes, installs, git writes. */
+    static final Pattern WRITES = Pattern.compile("(?:^|[^0-9&>])>{1,2}\\s*(?!/dev/null|&)[^\\s|;&]|\\bsed\\s+-[a-z]*i|\\btee\\b|"
+            + "\\b(?:mv|cp|rm|mkdir|touch|chmod|ln|patch|unzip|tar\\s+-?x)\\b|\\bgit\\s+(?:apply|commit|checkout|reset|merge|"
+            + "rebase|am|stash|mv|rm|restore)\\b|\\b(?:npm|pnpm|yarn|pip3?|cargo|go)\\s+(?:i|install|add|get|build)\\b");
+    /** A tool call that changes files in the workspace (posts into the board's outbox do not count). */
+    boolean editsFiles(String tool, JSONObject in) {
+        String t = tool == null ? "" : tool.toLowerCase(Locale.ROOT);
+        String path = in == null ? "" : in.optString("filePath", in.optString("path", ""));
+        if (!path.isEmpty() && path.startsWith(outbox().getAbsolutePath()))
+            return false;
+        if (t.equals("edit") || t.equals("write") || t.equals("patch") || t.equals("multiedit") || t.equals("apply_patch"))
+            return true;
+        if (t.equals("bash") || t.equals("shell")) {
+            String cmd = in == null ? "" : in.optString("command", "");
+            if (cmd.contains(outbox().getAbsolutePath()) || cmd.contains("post.sh"))
+                return false;
+            return WRITES.matcher(cmd).find();
+        }
+        return false;
+    }
     static final int MAX_TURNS = 80, MEMBER_TURNS = 14, HARD_MAX_WORKERS = 8, MIN_WORKERS = 1;
 
     CoMode(MainActivity a, File dir, File cwd, String task, String chatKey, String runProject, String runChat) {
@@ -239,7 +268,6 @@ final class CoMode implements CoView.Source {
         settings.key = a.settings.key;
         settings.effort = a.settings.effort;
         useMemberModels(Prefs.str(Prefs.CO_MODEL, ""), Prefs.str(Prefs.CO_VERIFIER_MODEL, ""));
-        maxRounds = 8; // iterate until the verifier approves (safety cap only)
         pool = Executors.newFixedThreadPool(parallelCap(a));
         Member c = new Member("coordinator", "coordinator");
         c.model = a.modelName();
@@ -311,10 +339,30 @@ final class CoMode implements CoView.Source {
         changed();
         if (fellBack != null)
             say("The co-worker model " + fellBack + " isn't available any more, so co-workers use the chat model.");
-        JSONObject plan = planTurn(coord, PLAN_PROMPT.replace("{RULES}", PLAN_RULES));
+        // A small task (one short line) has one track anyway: skip the coordinator's planning turn.
+        JSONObject plan = small(task) ? null : planTurn(coord, PLAN_PROMPT.replace("{RULES}", PLAN_RULES));
+        if (plan == null && small(task)) {
+            title = shortTitle(task);
+            coord.status = "waiting";
+            coord.activity = "Waiting for reports";
+        }
         // /co always runs a team (at least MIN_WORKERS co-workers + verifier); there is no "answer directly" path.
         plan(plan);
         startWork();
+    }
+    /** One short line with no code, list or attachment: a single track, so no planning turn is needed. */
+    static boolean small(String task) {
+        String t = task == null ? "" : task.trim();
+        return !t.isEmpty() && t.length() <= 160 && t.indexOf('\n') < 0 && !t.contains("```");
+    }
+    /** A 2-5 word board title from the task's own words. */
+    static String shortTitle(String task) {
+        String[] w = task.trim().replaceAll("[\\p{Punct}&&[^'-]]+", " ").trim().split("\\s+");
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < w.length && i < 5; i++)
+            b.append(i == 0 ? "" : " ").append(w[i]);
+        String t = b.toString();
+        return t.isEmpty() ? "Co mode" : Character.toUpperCase(t.charAt(0)) + t.substring(1);
     }
     /** The coordinator's planning turn (one retry when the reply is not JSON); null when it gave no usable plan. */
     JSONObject planTurn(Member coord, String prompt) throws Exception {
@@ -458,6 +506,10 @@ final class CoMode implements CoView.Source {
             waitIdle();
             if (stopped)
                 break;
+            // No rounds (like Antigravity): the team works until the verifier is satisfied; only the board's turn
+            // budget and a coordinator that has nothing left to assign end it early.
+            if (totalTurns >= MAX_TURNS)
+                break;
             if (allWorkersFailed()) {
                 Member any = firstFailed();
                 say("All co-workers failed" + (any == null ? "." : ": " + firstLine(any.error)) + " "
@@ -473,6 +525,17 @@ final class CoMode implements CoView.Source {
                 verifiedAt = round;
                 break;
             }
+            // Nothing open changed files: no verifier turn. Re-dispatch only a part that reported BLOCKED/FAILED.
+            boolean anyEdit = false, stuck = false;
+            for (Member m : open) {
+                anyEdit |= m.edited;
+                Post last = lastFrom(m.name, taskStart);
+                stuck |= last == null || STUCK.matcher(last.text).find() || m.status.equals("failed");
+            }
+            if (!anyEdit && !stuck)
+                break;
+            if (anyEdit) {
+            verifierRan = true;
             // Verification of what is still open
             phase = "Verifying";
             changed();
@@ -483,7 +546,7 @@ final class CoMode implements CoView.Source {
             StringBuilder who = new StringBuilder();
             for (Member m : open)
                 who.append(" @").append(m.name);
-            post("coordinator", "@verifier Round " + round + ": verify the parts not approved yet:" + who + ". "
+            post("coordinator", "@verifier Verify the parts not approved yet:" + who + ". "
                             + (verifierPlan.isEmpty() ? "Review the changed files and run the project's checks." : verifierPlan)
                             + " Re-run the key commands yourself and compare with the evidence reported; do not approve "
                             + "any claim that has no evidence."
@@ -507,14 +570,14 @@ final class CoMode implements CoView.Source {
                 verifiedAt = round;
                 break;
             }
-            if (round >= maxRounds) {
+            // A review round only when the verifier asks for fixes (ISSUES); silence or vague replies end the task.
+            if (verdict == null || !ISSUES.matcher(verdict.text).find())
                 break;
             }
             // Coordinator review → reassign
             phase = "Reviewing";
             changed();
-            String rv = turn(coord, REVIEW_PROMPT.replace("{TITLE}", title).replace("{ROUND}", String.valueOf(round))
-                                            .replace("{MAX}", String.valueOf(maxRounds)).replace("{TASK}", task)
+            String rv = turn(coord, REVIEW_PROMPT.replace("{TITLE}", title).replace("{TASK}", task)
                                             .replace("{POSTS}", boardSince(lastSeen)).replace("{MEMBERS}", memberSummary()),
                     true, false);
             coord.status = "waiting";
@@ -558,9 +621,12 @@ final class CoMode implements CoView.Source {
                 post("coordinator", "@" + name + " " + t);
                 assigned++;
             }
+            idleReviews = assigned == 0 ? idleReviews + 1 : 0;
+            if (idleReviews >= 2)
+                break; // the coordinator twice had nothing concrete to hand out: report what the team has
             if (assigned == 0) {
                 // Nothing parsed: send the verifier's findings back to every live co-worker.
-                post("coordinator", "@all Round " + round + ": fix the issues the verifier reported above that concern "
+                post("coordinator", "@all Fix the issues the verifier reported above that concern "
                                 + "your part, then report to @coordinator.");
             }
         }
@@ -574,7 +640,7 @@ final class CoMode implements CoView.Source {
             phase = "Summarizing";
             changed();
             String report = turn(coord, FINAL_PROMPT.replace("{TITLE}", title).replace("{OUTCOME}",
-                    result.equals("verified") ? "verified by @verifier" : "not fully verified")
+                    result.equals("verified") ? (verifierRan ? "verified by @verifier" : "read-only work, each report carries its own evidence") : "not fully verified")
                                                 .replace("{BOARD}", clip(boardText(taskStart), 24000)).replace("{TASK}", task),
                     true, false);
             coord.status = "waiting";
@@ -679,6 +745,7 @@ final class CoMode implements CoView.Source {
     }
     static final Pattern RESULT_DONE = Pattern.compile("(?im)^\\W*RESULT\\W*:?\\s*DONE\\b|\\[done\\]");
     static final Pattern ISSUES = Pattern.compile("\\bISSUES\\b");
+    static final Pattern STUCK = Pattern.compile("(?im)^\\W*RESULT\\W*:?\\s*(BLOCKED|FAILED)\\b");
     static final Pattern VERIFIED = Pattern.compile("\\bVERIFIED\\b");
     /** A co-worker's finished-work report (RESULT: DONE or [done]), which goes to the verifier. */
     static boolean isReport(String text) {
@@ -892,6 +959,7 @@ final class CoMode implements CoView.Source {
             m.brief = brief;
             m.offTask = false;
             m.verified = false;
+            m.edited = false;
             m.fixCycles = 0;
             if (m.status.equals("failed")) {
                 m.status = "waiting";
@@ -948,8 +1016,14 @@ final class CoMode implements CoView.Source {
         boolean issues = src != null && src.role.equals("verifier") && ISSUES.matcher(p.text).find();
         // A finished report always reaches the verifier at once (rolling verification), even if it named nobody.
         Member ver = member("verifier");
-        if (report && ver != null && !ver.stopped && !p.to.contains("verifier"))
+        // Read-only work (no file changed) needs no second agent: its report carries its own evidence.
+        boolean readOnly = report && !src.edited;
+        if (readOnly)
+            p.to.remove("verifier");
+        else if (report && ver != null && !ver.stopped && !p.to.contains("verifier"))
             p.to.add("verifier");
+        if (report && !readOnly)
+            verifierRan = true;
         if (p.to.isEmpty())
             p.to.add(from.equals("coordinator") ? "all" : "coordinator");
         List<Member> wake = new ArrayList<>();
@@ -962,8 +1036,10 @@ final class CoMode implements CoView.Source {
                 author.lastPost = p.n;
                 author.log.add(new Entry("post", p.text));
             }
+            if (readOnly)
+                selfVerifiedPost = p.n;
             if (report) {
-                author.verified = false; // a new report needs a new check
+                author.verified = readOnly; // a new report with changes needs a new check
                 author.offTask = false; // an idle co-worker that reports takes part in this task's verification
             }
             if (author != null && author.role.equals("verifier") && approvesPart(p.text) && !issues) {
@@ -1183,9 +1259,9 @@ final class CoMode implements CoView.Source {
         synchronized (lock) {
             for (int i = posts.size() - 1; i >= 0; i--)
                 if (posts.get(i).from.equals("verifier") && approvesPart(posts.get(i).text))
-                    return posts.get(i).n;
+                    return Math.max(selfVerifiedPost, posts.get(i).n);
         }
-        return 0;
+        return selfVerifiedPost;
     }
     Post lastFrom(String name, int after) {
         synchronized (lock) {
@@ -1408,8 +1484,11 @@ final class CoMode implements CoView.Source {
                                 }
                                 String out = st == null ? "" : st.optString("output", "").trim();
                                 String err = st == null ? "" : st.optString("error", "").trim();
+                                boolean wrote = m.role.equals("worker") && editsFiles(tool, in);
                                 synchronized (lock) {
                                     m.status = "tool";
+                                    if (wrote)
+                                        m.edited = true;
                                     if (m.said.isEmpty())
                                     m.activity = tool.startsWith("browser_") ? MainActivity.browserVerb(tool, false)
                                             : a.progressLine(tool, tool + "  " + firstLine(what)).replaceFirst(" $", "");
@@ -1516,9 +1595,9 @@ final class CoMode implements CoView.Source {
             JSONObject o = new JSONObject();
             synchronized (lock) {
                 o.put("title", title).put("task", task).put("live", live).put("outcome", outcome).put("phase", phase)
-                        .put("round", round).put("maxRounds", maxRounds).put("started", started).put("ended", ended)
+                        .put("started", started).put("ended", ended)
                         .put("now", System.currentTimeMillis()).put("verified", verified).put("postCount", posts.size())
-                        .put("verifierPlan", verifierPlan).put("lastSeen", lastSeen).put("totalTurns", totalTurns)
+                        .put("verifierPlan", verifierPlan).put("verifierRan", verifierRan).put("lastSeen", lastSeen).put("totalTurns", totalTurns)
                         .put("workerModel", CoModels.specOf(workerSettings))
                         .put("verifierModel", CoModels.specOf(verifierSettings));
                 JSONArray ms = new JSONArray();
@@ -1551,7 +1630,8 @@ final class CoMode implements CoView.Source {
                 .put("busyMs", m.busyMs).put("runningSince", run).put("brief", m.brief).put("paused", m.userPaused)
                 .put("stopped", m.stopped).put("error", firstLine(m.error)).put("logCount", m.log.size())
                 .put("session", m.session).put("readUpTo", m.readUpTo).put("started", m.started)
-                .put("lastPost", m.lastPost).put("taskTurns", m.taskTurns).put("offTask", m.offTask);
+                .put("lastPost", m.lastPost).put("taskTurns", m.taskTurns).put("offTask", m.offTask)
+                .put("edited", m.edited);
         JSONArray tail = new JSONArray();
         for (int i = Math.max(0, m.log.size() - 3); i < m.log.size(); i++) {
             Entry e = m.log.get(i);
@@ -1693,6 +1773,7 @@ final class CoMode implements CoView.Source {
             taskStart = posts.size();
             lastSeen = posts.size();
             round = 0;
+            idleReviews = 0;
             verified = false;
             verifiedAt = -1;
             verdictPost = 0;
@@ -1702,9 +1783,12 @@ final class CoMode implements CoView.Source {
             phase = "Planning";
             totalTurns = 0;
             userAssignedAt = 0;
+            verifierRan = false;
+            selfVerifiedPost = 0;
             for (Member m : members) {
                 m.taskTurns = 0;
                 m.verified = false;
+                m.edited = false;
                 m.fixCycles = 0;
                 m.peerWakes = 0;
                 m.peerWakeRound = 0;
@@ -1749,6 +1833,7 @@ final class CoMode implements CoView.Source {
             co.round = o.optInt("round", 1);
             co.lastSeen = o.optInt("lastSeen", 0);
             co.verified = o.optBoolean("verified", false);
+            co.verifierRan = o.optBoolean("verifierRan", true);
             co.totalTurns = o.optInt("totalTurns", 0);
             // Runs saved before member models existed ran everything on the chat model.
             co.useMemberModels(o.optString("workerModel", ""), o.optString("verifierModel", ""));
@@ -1772,6 +1857,7 @@ final class CoMode implements CoView.Source {
                 m.readUpTo = j.optInt("readUpTo", 0);
                 m.taskTurns = j.optInt("taskTurns", m.turns);
                 m.offTask = j.optBoolean("offTask", false);
+                m.edited = j.optBoolean("edited", true); // unknown (older state): keep the verifier in the loop
                 m.lastPost = j.optInt("lastPost", 0);
                 m.started = j.optBoolean("started", m.turns > 0);
                 m.stopped = j.optBoolean("stopped", false);

@@ -255,6 +255,11 @@ final class Policy {
             + "complete `prompt` with every detail it needs, since it cannot see this conversation. Do not use "
             + "them for a quick single step you can do yourself faster. While they run, do the non-overlapping "
             + "work or call `wait`; never poll them. Check what they report before you rely on it.\n";
+    /** Every agent writes its own live status line (owlbit_status) instead of the user reading raw tool names. */
+    static final String STATUS = "\n# Live status\n\nThe user watches a live status line instead of raw tool names. "
+            + "Before your first other tool call of a task, call `owlbit_status` with what you are about to do in 3-8 "
+            + "words of your own, in the user's language; call it again each time your step changes (not for every tool "
+            + "call). Tell every subagent you start to do the same. Skip it only for a reply that needs no tools.\n";
     File instructions(File brain, boolean planOnly) throws Exception {
         if (brain == null)
             return null;
@@ -270,6 +275,7 @@ final class Policy {
             s.append(text(b, ask, planOnly, Prefs.knowledgeWork(), Prefs.fast()));
             if (Prefs.bool(Prefs.SUBAGENTS, true))
                 s.append(SUBAGENTS);
+            s.append(STATUS);
         }
         s.append(Toolbox.instructions(a));
         s.append(FINISH);

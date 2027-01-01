@@ -189,7 +189,7 @@ transform:scale(.96);transition:transform .25s var(--ease)}
 "use strict";
 var P = window.Pocket || null;
 var $ = function (id) { return document.getElementById(id); };
-var S = {members: [], posts: [], live: false, title: "Co mode", phase: "", round: 0, maxRounds: 0, started: Date.now(), ended: 0};
+var S = {members: [], posts: [], live: false, title: "Co mode", phase: "", started: Date.now(), ended: 0};
 var skew = 0, lastN = 0, tab = null, openName = null, logCount = 0, target = "all";
 var COLORS = {thinking: "#8ab4f8", queued: "#8ab4f8", tool: "#c58af9", waiting: "#87888f", idle: "#6b6c72", done: "#81c995",
   failed: "#f28b82", paused: "#fdd663", stopped: "#6b6c72"};
@@ -262,8 +262,8 @@ Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (el) { 
 /* ---------------- header */
 function header() {
   $("title").textContent = "Co mode · " + (S.title || "");
-  var sub = (S.taskNo > 1 ? "Task " + S.taskNo + " · " : "") + (S.live ? S.phase + (S.round > 0 ? " · round " + S.round + "/" + S.maxRounds : "")
-                   : ({verified: "Verified by @verifier", answered: "Answered directly", stopped: "Stopped", unverified: "Finished without approval", interrupted: "Interrupted"}[S.outcome] || "Finished"));
+  var sub = (S.taskNo > 1 ? "Task " + S.taskNo + " · " : "") + (S.live ? S.phase
+                   : ({verified: S.verifierRan === false ? "Done" : "Verified by @verifier", answered: "Answered directly", stopped: "Stopped", unverified: "Finished without approval", interrupted: "Interrupted"}[S.outcome] || "Finished"));
   $("sub").textContent = sub;
   var d = $("ldot");
   d.style.background = S.live ? "#81c995" : (S.outcome === "stopped" || S.outcome === "interrupted" ? "#6b6c72" : "#81c995");
@@ -274,8 +274,7 @@ function header() {
   $("nm").textContent = workers ? workers : "";
   $("nb").textContent = S.postCount ? S.postCount : "";
   var w = S.members.filter(function (m) { return active(m.status); }).length;
-  $("gcap").textContent = S.live ? (w ? w + (w === 1 ? " agent working" : " agents working") : "Waiting for the next step")
-    + (S.round > 0 ? " · round " + S.round + "/" + S.maxRounds : "") : sub;
+  $("gcap").textContent = S.live ? (w ? w + (w === 1 ? " agent working" : " agents working") : "Waiting for the next step") : sub;
 }
 function tick() {
   var end = S.live ? now() : (S.ended || now());
