@@ -912,6 +912,37 @@ final class Engine {
             return null;
         }
     }
+    /**
+     * A copy of a session's conversation (a new session id that carries its history), or null when no server is up
+     * or the server can't fork. Used for Co mode workers forked from another member.
+     */
+    static String forkSession(File dir, String session) {
+        Warm w = anyWarm();
+        if (w == null || session == null || session.isEmpty()) return null;
+        for (String path : new String[] {"/session/" + session + "/fork", "/api/session/" + session + "/fork"})
+            try {
+                java.net.HttpURLConnection c = http(w, "POST", path, dir);
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.getOutputStream().write("{}".getBytes("UTF-8"));
+                c.getOutputStream().close();
+                try {
+                    if (c.getResponseCode() / 100 != 2) continue;
+                    StringBuilder b = new StringBuilder();
+                    try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                        for (String l; (l = in.readLine()) != null;) b.append(l);
+                    }
+                    JSONObject o = new JSONObject(b.toString());
+                    JSONObject d = o.optJSONObject("data");
+                    String id = (d != null ? d : o).optString("id", "");
+                    if (id.startsWith("ses")) return id;
+                } finally {
+                    c.disconnect();
+                }
+            } catch (Exception ignored) {
+            }
+        return null;
+    }
     /** Stops one subagent (its child session) on whichever server runs it. */
     static void stopSession(File dir, String session) {
         Warm w = anyWarm();

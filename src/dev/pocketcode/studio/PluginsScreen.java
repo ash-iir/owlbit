@@ -843,22 +843,23 @@ final class PluginsScreen {
     void coPage() {
         Ui.Page pg = a.page("Co mode", null);
         hero(pg, "co", "Co mode", "Built in · Owlbit");
-        para(pg, "Type /co and a task. A coordinator splits it between co-workers it creates, each in its own "
-                + "OpenCode session, and a verifier checks their work until it's right. You watch them live.");
+        para(pg, "Type /co and a task. This conversation leads a team: it splits the work between named members "
+                + "that talk on one shared board, adds a verifier when files change, and reports back here. Members sleep "
+                + "without using your quota until a post calls on them. You watch them live and can message any of them.");
         LinearLayout card = a.card();
         card.addView(a.settingRow("Co mode", "Allow /co in conversations.",
                 a.toggle(Prefs.bool("ag.swarm.enabled", true), on -> { Prefs.put("ag.swarm.enabled", on); fill(); })));
         a.divider(card);
         String coModel = Prefs.str(Prefs.CO_MODEL, "");
         TextView[] coLbl = new TextView[1];
-        card.addView(a.settingRow("Co-worker model", CoModels.choiceLabel(a, coModel, "Same as chat model"),
-                a.chip("Change", () -> CoModels.pick(a, "Co-worker model", Prefs.str(Prefs.CO_MODEL, ""),
+        card.addView(a.settingRow("Default member model", CoModels.choiceLabel(a, coModel, "Same as chat model"),
+                a.chip("Change", () -> CoModels.pick(a, "Default member model", Prefs.str(Prefs.CO_MODEL, ""),
                         "Same as chat model", spec -> { Prefs.put(Prefs.CO_MODEL, spec); pg.dialog.dismiss(); coPage(); }))));
         a.divider(card);
         String vModel = Prefs.str(Prefs.CO_VERIFIER_MODEL, "");
-        card.addView(a.settingRow("Verifier model", CoModels.choiceLabel(a, vModel, "Same as co-workers"),
-                a.chip("Change", () -> CoModels.pick(a, "Verifier model", Prefs.str(Prefs.CO_VERIFIER_MODEL, ""),
-                        "Same as co-workers", spec -> { Prefs.put(Prefs.CO_VERIFIER_MODEL, spec); pg.dialog.dismiss(); coPage(); }))));
+        card.addView(a.settingRow("Default verifier model", CoModels.choiceLabel(a, vModel, "Same as members"),
+                a.chip("Change", () -> CoModels.pick(a, "Default verifier model", Prefs.str(Prefs.CO_VERIFIER_MODEL, ""),
+                        "Same as members", spec -> { Prefs.put(Prefs.CO_VERIFIER_MODEL, spec); pg.dialog.dismiss(); coPage(); }))));
         if (CoMode.current != null) {
             a.divider(card);
             CoMode co = CoMode.current;
@@ -867,7 +868,7 @@ final class PluginsScreen {
         }
         pg.content.addView(card, a.lp(Ui.F, Ui.W));
         a.gap(pg.content, 12);
-        TextView q = a.label("Every co-worker is its own session, so Co mode uses your model quota faster.", a.sp(12.5f), Ui.DIM);
+        TextView q = a.label("Every member is its own agent, so Co mode uses your model quota faster. Name a model in your message to run a member on it.", a.sp(12.5f), Ui.DIM);
         pg.content.addView(q, a.margin(Ui.F, Ui.W, 4, 0, 4, 0));
         pg.dialog.show();
     }

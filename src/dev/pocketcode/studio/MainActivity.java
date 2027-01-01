@@ -3254,6 +3254,52 @@ public final class MainActivity extends Workspace {
             }
         });
     }
+    /** A message in the conversation a Co mode run belongs to (the user's words sent from the live view). */
+    void coRecord(String runProject, String runChat, String role, String text) {
+        runOnUiThread(() -> {
+            if (project != null && project.root.getName().equals(runProject) && chatName.equals(runChat)) {
+                append(role, text);
+                saveChat();
+            } else
+                appendToChatFile(runProject, runChat, role, text);
+        });
+    }
+    /**
+     * The coordinator's reply that lists its team: the Co card (live view link) moves below it, so the reply ends
+     * with the link like a normal message.
+     */
+    void coSayWithCard(String runProject, String runChat, String text, String dirName) {
+        runOnUiThread(() -> {
+            String clean = redact(text);
+            boolean here = project != null && project.root.getName().equals(runProject) && chatName.equals(runChat);
+            ChatRun r = runs.get(key(runProject, runChat));
+            JSONArray msgs = here ? messages : r != null ? r.messages : null;
+            if (msgs == null) {
+                appendToChatFile(runProject, runChat, "assistant", clean);
+                return;
+            }
+            for (int i = msgs.length() - 1; i >= 0; i--) {
+                JSONObject m = msgs.optJSONObject(i);
+                if (m != null && "co".equals(m.optString("role")) && dirName.equals(m.optString("text"))) {
+                    msgs.remove(i);
+                    break;
+                }
+            }
+            if (here) {
+                record("assistant", clean);
+                record("co", dirName);
+                saveChat();
+                render();
+            } else {
+                rec(r, "assistant", clean);
+                rec(r, "co", dirName);
+            }
+            if (r != null && !resumed) {
+                r.status = CoMode.firstLine(clean.replace("*", ""));
+                serviceUpdate();
+            }
+        });
+    }
     void appendToChatFile(String projectName, String chat, String role, String text) {
         ChatRun live = runs.get(key(projectName, chat));
         if (live != null) { // its run keeps the chat and saves it when it ends
@@ -3502,15 +3548,16 @@ public final class MainActivity extends Workspace {
         ChatRun r = beginRun("co");
         r.title = "Co mode";
         r.name = co.title;
-        r.status = "Planning…";
+        r.status = "Starting…";
         r.engine = engine.fork();
         co.engine = r.engine;
         co.policy = r.policy;
         coRun = r;
         CoMode.current = co;
+        co.chatSession = sess(r);
         co.listeners.add(this::onCoChanged);
         liveProgress = "";
-        thinkingText = resume ? "Co mode · resuming…" : "Co mode · planning…";
+        thinkingText = resume ? "Co mode · resuming…" : "Co mode · starting…";
         render();
         serviceStart(r);
         String[] problem = {""};
@@ -3552,6 +3599,9 @@ public final class MainActivity extends Workspace {
                 boolean same = shown(r);
                 if (same)
                     changed = changes;
+                CoMode.Member lead = co.member("coordinator"); // the conversation continues on its agent's session
+                if (lead != null && !lead.session.isEmpty())
+                    sess(r, lead.session);
                 if (!problem[0].isEmpty())
                     rec(r, problem[0].equals("Co mode stopped.") ? "note" : "error", problem[0]);
                 saveRun(r);
@@ -4065,8 +4115,9 @@ public final class MainActivity extends Workspace {
         box.setBackground(bg(ELEVATED, 18, STRONG_LINE));
         pad(box, 14, 10);
         box.setAlpha(.75f);
-        TextView t = label(queued.get(index), sp(15), TEXT);
-        box.addView(t);
+        box.setMinimumWidth(dp(170));
+        TextView t = label(shownText(queued.get(index)), sp(15), TEXT);
+        box.addView(t, lp(W, W));
         gap(box, 8);
         LinearLayout r = row();
         r.addView(label("Queued", sp(12.5f), muted()));
@@ -4084,7 +4135,7 @@ public final class MainActivity extends Workspace {
                 drainQueue();
         });
         r.addView(now);
-        box.addView(r);
+        box.addView(r, lp(W, W));
         return box;
     }
     View changesCard() {
@@ -4729,10 +4780,11 @@ public final class MainActivity extends Workspace {
             box.addView(caps("Request stopped"));
             gap(box, 6);
         }
+        String body = me ? attachedImages(box, text) : text;
         if (!me && !error && text.contains("```"))
             richText(box, text);
-        else
-            prose(box, text, me, error);
+        else if (!body.isEmpty())
+            prose(box, body, me, error);
         LinearLayout.LayoutParams p = margin(me ? W : F, W, me ? 48 : 0, me ? 14 : 4, 0, me ? 12 : 8);
         p.gravity = me ? Gravity.END : Gravity.START;
         addToStream(box, p);
@@ -4793,6 +4845,47 @@ public final class MainActivity extends Workspace {
                 return true;
             });
         }
+    }
+    /**
+     * Your message's attached pictures ("📎 name" lines whose file is in the chat's uploads) as thumbnails at the top
+     * of its bubble; returns the text without those lines. Other attachments stay as 📎 lines.
+     */
+    String attachedImages(LinearLayout box, String text) {
+        if (text == null || !text.contains("\uD83D\uDCCE") || project == null || chatName.isEmpty())
+            return text == null ? "" : text;
+        File dir = new File(Artifacts.brain(chats(), chatName), "uploads");
+        StringBuilder rest = new StringBuilder();
+        for (String line : text.split("\n", -1)) {
+            String name = line.startsWith("\uD83D\uDCCE ") ? line.substring(3).trim() : null;
+            File f = name == null ? null : new File(dir, name);
+            if (f != null && f.isFile() && name.toLowerCase(Locale.ROOT).matches(".*\\.(png|jpe?g|webp|gif|bmp|heic)$")) {
+                try {
+                    android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeFile(f.getPath(), o);
+                    int max = dp(220), sample = 1;
+                    while (o.outWidth / (sample * 2) >= max || o.outHeight / (sample * 2) >= max * 2) sample *= 2;
+                    o = new android.graphics.BitmapFactory.Options();
+                    o.inSampleSize = sample;
+                    android.graphics.Bitmap bm = android.graphics.BitmapFactory.decodeFile(f.getPath(), o);
+                    if (bm != null) {
+                        ImageView iv = new ImageView(this);
+                        iv.setImageBitmap(bm);
+                        iv.setAdjustViewBounds(true);
+                        iv.setMaxWidth(max);
+                        iv.setMaxHeight(max * 2);
+                        iv.setClipToOutline(true);
+                        iv.setBackground(bg(0, 12, 0));
+                        iv.setContentDescription(name);
+                        box.addView(iv, margin(W, W, 0, 2, 0, 4));
+                        continue;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            rest.append(rest.length() == 0 ? "" : "\n").append(line);
+        }
+        return rest.toString().trim();
     }
     // ------------------------------------------------------------------ version history (built in, no git needed)
     /** Puts the project's files back to a saved version, after showing what changes; the current state is saved first. */
@@ -5980,14 +6073,32 @@ public final class MainActivity extends Workspace {
         }
         gap(bar, 8);
         boolean live = !home && running; // Home's composer always starts a new chat, beside any running ones
-        View send = live ? ag("stopSquare", 0xff111114, 13) : ag("arrowUp", 0xff111114, 17);
+        // While a run works the round button is Stop only while the box is empty; text or an attachment turns it
+        // into Send (steer or queue, per "Messages while running").
+        FrameLayout send = new FrameLayout(this);
+        View stopIcon = ag("stopSquare", 0xff111114, 13), sendIcon = ag("arrowUp", 0xff111114, 17);
+        send.addView(stopIcon, new FrameLayout.LayoutParams(F, F));
+        send.addView(sendIcon, new FrameLayout.LayoutParams(F, F));
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
         circle.setColor(0xffffffff);
         send.setBackground(circle);
-        send.setContentDescription(live ? "Stop" : "Send message");
+        Runnable sendState = () -> {
+            boolean stop = live && e.getText().toString().trim().isEmpty() && uploads.isEmpty();
+            stopIcon.setVisibility(stop ? View.VISIBLE : View.GONE);
+            sendIcon.setVisibility(stop ? View.GONE : View.VISIBLE);
+            send.setContentDescription(stop ? "Stop" : "Send message");
+        };
+        sendState.run();
+        e.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) {
+                sendState.run();
+            }
+        });
         send.setOnClickListener(v -> {
-            if (live && composer.getText().toString().trim().isEmpty())
+            if (live && e.getText().toString().trim().isEmpty() && uploads.isEmpty())
                 stopRun(shownRun); // this chat's run only
             else
                 submit();
@@ -6687,15 +6798,19 @@ public final class MainActivity extends Workspace {
             return;
         }
         if (running) {
+            // Attachments go with the message: copied next to the chat, named in the prompt (as a normal turn does).
+            String sent = withUploads(text);
             composer.setText("");
             draft = "";
-            if (steerNow(text))
+            if (steerNow(sent))
                 return;
-            if ("now".equals(Prefs.str(Prefs.QUEUE, "steer"))) {
-                queued.add(0, text);
+            CoMode liveCo = CoMode.current;
+            boolean coRun = liveCo != null && liveCo.live && shownRun != null && liveCo.chatKey.equals(shownRun.key);
+            if ("now".equals(Prefs.str(Prefs.QUEUE, "steer")) && !coRun) {
+                queued.add(0, sent);
                 stopRun(shownRun);
             } else
-                queued.add(text);
+                queued.add(sent);
             render();
             return;
         }
@@ -6706,19 +6821,58 @@ public final class MainActivity extends Workspace {
      * running OpenCode session as the user's next message (Co mode: to the coordinator) without stopping the run. Its
      * bubble shows at once. Returns false when it cannot steer; the caller then queues the message as before.
      */
+    /**
+     * The message typed while a run works, with the composer's attachments folded in: each file is copied into the
+     * chat's folder and named on an "Attached file:" line (the agent reads it from there); the composer's
+     * attachments are cleared. Queued messages carry the same lines to the next turn.
+     */
+    String withUploads(String text) {
+        if (uploads.isEmpty() || project == null)
+            return text;
+        StringBuilder b = new StringBuilder(text);
+        File brain = Artifacts.brain(chats(), chatName.isEmpty() ? (chatName = System.currentTimeMillis() + ".json") : chatName);
+        for (File f : new ArrayList<>(uploads)) {
+            File dest = new File(brain, "uploads/" + f.getName());
+            try {
+                Project.mkdir(dest.getParentFile());
+                java.nio.file.Files.copy(f.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception ex) {
+                dest = f;
+            }
+            b.append(b.length() == 0 ? "" : "\n\n").append(ATTACHED).append(dest.getAbsolutePath());
+        }
+        uploads.clear();
+        return b.toString();
+    }
+    static final String ATTACHED = "Attached file: ";
+    /** How a message with "Attached file:" lines is shown in its bubble: each file as a 📎 line with its name. */
+    static String shownText(String text) {
+        if (text == null || !text.contains(ATTACHED))
+            return text;
+        StringBuilder b = new StringBuilder();
+        for (String line : text.split("\n", -1)) {
+            if (line.startsWith(ATTACHED)) {
+                String path = line.substring(ATTACHED.length()).trim();
+                line = "\uD83D\uDCCE " + path.substring(path.lastIndexOf('/') + 1);
+            }
+            b.append(b.length() == 0 ? "" : "\n").append(line);
+        }
+        return b.toString().replaceAll("\n{3,}", "\n\n").trim();
+    }
     boolean steerNow(String text) {
-        if (!"steer".equals(Prefs.str(Prefs.QUEUE, "steer")) || text.isEmpty() || text.startsWith("/")
-                || !uploads.isEmpty() || project == null || shownRun == null)
+        if (text.isEmpty() || text.startsWith("/") || project == null || shownRun == null)
             return false;
         ChatRun r = shownRun;
         CoMode co = CoMode.current;
         if (co != null && co.live && co.chatKey.equals(r.key)) {
+            // a live team: the coordinator (this conversation's agent) takes every message at once, awake or asleep
             if (!co.userMessage(text))
                 return false;
-        } else if (!r.steerable || r.engine == null || !r.engine.steer(text))
+        } else if (!"steer".equals(Prefs.str(Prefs.QUEUE, "steer")) || !r.steerable || r.engine == null
+                || !r.engine.steer(text))
             return false;
         mentions.clear();
-        append("user", text);
+        append("user", shownText(text));
         saveChat();
         render();
         return true;
@@ -7839,7 +7993,7 @@ public final class MainActivity extends Workspace {
             if (text.contains("@" + m))
                 prompt.append("\n\nUse the project file @").append(m).append(" for context.");
         List<File[]> copies = new ArrayList<>();
-        StringBuilder shown = new StringBuilder(text);
+        StringBuilder shown = new StringBuilder(shownText(text));
         for (File f : uploads) {
             File dest = new File(brain, "uploads/" + f.getName());
             copies.add(new File[] {f, dest});

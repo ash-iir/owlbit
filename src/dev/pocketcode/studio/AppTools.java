@@ -118,6 +118,7 @@ final class AppTools {
         } catch (JSONException ignored) {
         }
         { JSONArray m = MemoryTools.tools(); for (int i = 0; i < m.length(); i++) a.put(m.opt(i)); }
+        { JSONArray co = CoMode.tools(); for (int i = 0; i < co.length(); i++) a.put(co.opt(i)); }
         JSONArray phone = PhoneTools.tools();
         for (int i = 0; i < phone.length(); i++) a.put(phone.opt(i));
         return a;
@@ -126,6 +127,8 @@ final class AppTools {
     static JSONObject call(String name, JSONObject a) {
         if (name.startsWith("owlbit_memory_") || name.startsWith("memory_") || name.startsWith("owlbit_palace_")
                 || name.startsWith("palace_")) return MemoryTools.call(name, a);
+        if (CoMode.isTool(name))
+            return CoMode.call(name, a);
         if (name.startsWith("phone_") || name.startsWith("owlbit_phone_"))
             return PhoneTools.call(name, a);
         if (name.startsWith("notifications_") || name.startsWith("owlbit_notifications_")) return NotificationTools.call(name, a);
