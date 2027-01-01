@@ -117,7 +117,8 @@ final class AppTools {
     }
 
     static JSONObject call(String name, JSONObject a) {
-        if (name.startsWith("owlbit_memory_") || name.startsWith("memory_")) return MemoryTools.call(name, a);
+        if (name.startsWith("owlbit_memory_") || name.startsWith("memory_") || name.startsWith("owlbit_palace_")
+                || name.startsWith("palace_")) return MemoryTools.call(name, a);
         if (name.startsWith("phone_") || name.startsWith("owlbit_phone_"))
             return PhoneTools.call(name, a);
         if (name.startsWith("notifications_") || name.startsWith("owlbit_notifications_")) return NotificationTools.call(name, a);

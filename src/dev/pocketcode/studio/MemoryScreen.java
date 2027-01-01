@@ -37,6 +37,8 @@ final class MemoryScreen {
         Ui.Page pg = a.page("Memory", "What the agent remembers about you across chats. Tap a fact to edit it; swipe "
                 + "it away or tap the trash to forget it. Pinned facts always stay in the agent's context.");
         LinearLayout c = pg.content;
+        c.addView(palaceCard(), a.lp(Ui.F, Ui.W));
+        a.gap(c, 14);
         search = a.input("Search memory");
         search.setBackground(a.bg(Ui.SIDEBAR, 22, Ui.LINE));
         search.setTextSize(a.ts(14));
@@ -67,6 +69,45 @@ final class MemoryScreen {
         });
         refresh();
         pg.dialog.show();
+    }
+
+    /** Memory palace (verbatim conversations, MemPalace-style): size, search-model state, download and clear. */
+    private View palaceCard() {
+        LinearLayout card = a.card();
+        card.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
+        card.addView(a.label("Memory palace", a.ts(14.5f), Ui.TEXT), a.lp(Ui.W, Ui.W));
+        a.gap(card, 4);
+        TextView info = a.label("", a.ts(12.5f), Ui.MUTED);
+        info.setGravity(Gravity.START);
+        card.addView(info, a.lp(Ui.F, Ui.W));
+        a.gap(card, 10);
+        LinearLayout btns = a.row();
+        card.addView(btns, a.lp(Ui.F, Ui.W));
+        Runnable[] paint = new Runnable[1];
+        paint[0] = () -> {
+            int n = Palace.count(a);
+            String st = Palace.modelState;
+            boolean ready = Palace.Embedder.ready(a);
+            info.setText("Every finished chat turn is kept word for word, by project and chat, so the agent can look "
+                    + "back at earlier work. " + (n == 0 ? "Nothing stored yet." : n + (n == 1 ? " piece" : " pieces") + " stored.")
+                    + "\nSearch: " + (ready ? "smart search on (on this phone, nothing sent)"
+                            : st.equals("downloading") ? "downloading smart search (23 MB)\u2026"
+                            : st.isEmpty() || st.startsWith("waiting") ? "keywords only (smart search downloads on Wi-Fi)" : st));
+            btns.removeAllViews();
+            if (!ready && !st.equals("downloading"))
+                btns.addView(a.chip("Get smart search", () -> Palace.download(a, () -> a.runOnUiThread(paint[0]))), a.lp(Ui.W, Ui.W));
+            if (btns.getChildCount() > 0) a.gap(btns, 10);
+            TextView clear = a.label("Clear palace", a.ts(13), Ui.RED);
+            a.pad(clear, 10, 6);
+            a.press(clear, 0, 14, 0, () -> a.confirm("Clear the memory palace?",
+                    "The agent forgets every stored conversation. Saved facts stay. This can't be undone.", "Clear", () -> {
+                        Palace.clear(a);
+                        paint[0].run();
+                    }));
+            btns.addView(clear, a.lp(Ui.W, Ui.W));
+        };
+        paint[0].run();
+        return card;
     }
 
     void refresh() {

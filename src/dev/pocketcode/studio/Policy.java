@@ -264,6 +264,7 @@ final class Policy {
         if (Browser.enabled() && (WebAgent.on() || Browser.available(a)))
             s.append(Browser.instructions(a));
         s.append(MemoryStore.instructions(a));
+        s.append(Palace.instructions(a));
         VoiceCall call = VoiceCall.active;
         if (call != null && !call.dictate)
             s.append("\n# Voice call\n\nThe user is talking to you in a live voice call right now. Their messages are "

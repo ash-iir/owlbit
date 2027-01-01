@@ -2287,6 +2287,7 @@ public final class MainActivity extends Workspace {
         try {
             File dir = new File(new File(projects, projectName), "chats");
             new File(dir, file).delete();
+            Palace.forgetChat(this, file);
             Project.erase(Artifacts.brain(dir, file));
             // Co / swarm state folders of this chat ("<chat>-<run>.co") go with it.
             String base = file.endsWith(".json") ? file.substring(0, file.length() - 5) : file;
@@ -7699,6 +7700,25 @@ public final class MainActivity extends Workspace {
         return "Working · " + what;
     }
     static final String STOPPED = "\u0000stopped";
+    /** Files the finished turn (last user message + the replies after it, verbatim) in the memory palace. */
+    void palaceTurn(JSONArray msgs, String proj, String title, String chat) {
+        try {
+            int u = -1;
+            for (int i = msgs.length() - 1; i >= 0; i--) {
+                JSONObject o = msgs.optJSONObject(i);
+                if (o != null && "user".equals(o.optString("role"))) { u = i; break; }
+            }
+            if (u < 0) return;
+            StringBuilder reply = new StringBuilder();
+            for (int i = u + 1; i < msgs.length(); i++) {
+                JSONObject o = msgs.optJSONObject(i);
+                if (o != null && "assistant".equals(o.optString("role")) && !o.optString("text").trim().isEmpty())
+                    reply.append(reply.length() > 0 ? "\n\n" : "").append(o.optString("text").trim());
+            }
+            Palace.saveTurn(this, proj, title, chat, msgs.optJSONObject(u).optString("text"), reply.toString());
+        } catch (Exception ignored) {
+        }
+    }
     void finishRun(ChatRun r, String problemText, List<String> changes, Map<String, Long> before,
             Set<String> shownArtifacts) {
         String runProject = r.project, runChat = r.chat;
@@ -7750,6 +7770,8 @@ public final class MainActivity extends Workspace {
         if (problemText.isEmpty())
             autoTitle(runProject, runChat);
         Meta m = meta(new File(new File(new File(projects, runProject), "chats"), runChat));
+        if (problemText.isEmpty() && !r.automation && !r.kind.equals("co"))
+            palaceTurn(same ? messages : r.messages, runProject, m.title, runChat);
         if (!automationFinished(runProject, runChat, !problemText.isEmpty() && !STOPPED.equals(problemText),
                     STOPPED.equals(problemText) ? "Stopped" : problemText))
             alertUser(problemText.isEmpty() ? "Agent finished" : "Agent stopped", m.title, false, runProject, runChat,

@@ -36,6 +36,29 @@ final class MemoryTools {
             a.put(tool("memory_forget", "Delete a remembered fact by id (when the user says 'forget …'; find the id "
                             + "with memory_search first).",
                     "\"id\":{\"type\":\"integer\"}", "id"));
+            String scope = "\"wing\":{\"type\":\"string\",\"description\":\"Project name; omit for all wings\"},"
+                    + "\"room\":{\"type\":\"string\",\"description\":\"Chat title; optional\"}";
+            a.put(tool("palace_search",
+                    "Search the memory palace: every past conversation turn, verbatim, across all chats (semantic + "
+                            + "keyword). Use before answering anything that depends on earlier conversations or work. "
+                            + "Scope with wing (project) first, then widen. Empty query lists the newest.",
+                    "\"query\":{\"type\":\"string\"}," + scope
+                            + ",\"limit\":{\"type\":\"integer\",\"description\":\"Default 5, max 20\"}", "query"));
+            a.put(tool("palace_add", "File verbatim text worth keeping in the memory palace (a decision, spec, result) "
+                            + "that isn't already in a chat. Never secrets.",
+                    "\"text\":{\"type\":\"string\"}," + scope, "text", "wing"));
+            a.put(tool("palace_wings", "List the palace's wings (projects) and rooms (chats) with drawer counts.",
+                    "\"wing\":{\"type\":\"string\",\"description\":\"Only this wing; optional\"}"));
+            a.put(tool("palace_diary_write", "Write one entry in an agent's diary (per-project agent memory: what was "
+                            + "done, decisions, next steps).",
+                    "\"agent\":{\"type\":\"string\",\"description\":\"The agent's name\"},"
+                            + "\"wing\":{\"type\":\"string\",\"description\":\"Project name\"},"
+                            + "\"text\":{\"type\":\"string\"}", "agent", "wing", "text"));
+            a.put(tool("palace_diary_read", "Read an agent's latest diary entries (optionally searched).",
+                    "\"agent\":{\"type\":\"string\"},\"wing\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},"
+                            + "\"limit\":{\"type\":\"integer\",\"description\":\"Default 10\"}", "agent"));
+            a.put(tool("palace_forget", "Delete one palace drawer by id (when the user asks to forget it).",
+                    "\"id\":{\"type\":\"integer\"}", "id"));
         } catch (JSONException ignored) {
         }
         return a;
@@ -71,11 +94,53 @@ final class MemoryTools {
                 if (f == null || !MemoryStore.forget(AppTools.app, id)) return WebAgent.error("No fact with id " + id);
                 return WebAgent.text(new JSONObject().put("forgotten", f.json()).toString());
             }
+            case "palace_search": {
+                int limit = Math.max(1, Math.min(a.optInt("limit", 5), 20));
+                JSONArray out = new JSONArray();
+                for (Palace.Drawer d : Palace.search(AppTools.app, a.optString("query"), a.optString("wing"),
+                             a.optString("room"), null, null, limit)) out.put(d.json(false));
+                return WebAgent.text(new JSONObject().put("count", out.length()).put("semantic",
+                        Palace.Embedder.ready(AppTools.app)).put("drawers", out).toString());
+            }
+            case "palace_add": {
+                String text = a.optString("text").trim();
+                if (text.isEmpty()) return WebAgent.error("text is required");
+                long id = Palace.add(AppTools.app, a.optString("wing"), a.optString("room"), "", "note", "", text);
+                palaceEmbedLater();
+                return WebAgent.text(new JSONObject().put("saved", true).put("id", id).toString());
+            }
+            case "palace_wings":
+                return WebAgent.text(new JSONObject().put("wings", Palace.wings(AppTools.app, a.optString("wing").trim())).toString());
+            case "palace_diary_write": {
+                String agent = a.optString("agent").trim(), text = a.optString("text").trim();
+                if (agent.isEmpty() || text.isEmpty()) return WebAgent.error("agent and text are required");
+                long id = Palace.add(AppTools.app, a.optString("wing"), "diary", "", "diary", agent, text);
+                palaceEmbedLater();
+                return WebAgent.text(new JSONObject().put("saved", true).put("id", id).toString());
+            }
+            case "palace_diary_read": {
+                String agent = a.optString("agent").trim();
+                if (agent.isEmpty()) return WebAgent.error("agent is required");
+                int limit = Math.max(1, Math.min(a.optInt("limit", 10), 50));
+                JSONArray out = new JSONArray();
+                for (Palace.Drawer d : Palace.search(AppTools.app, a.optString("query"), a.optString("wing"), null,
+                             "diary", agent, limit)) out.put(d.json(true));
+                return WebAgent.text(new JSONObject().put("count", out.length()).put("entries", out).toString());
+            }
+            case "palace_forget": {
+                long id = a.optLong("id", -1);
+                if (id < 0 || !Palace.forget(AppTools.app, id)) return WebAgent.error("No drawer with id " + id);
+                return WebAgent.text(new JSONObject().put("forgotten", id).toString());
+            }
             default: return WebAgent.error("Unknown tool " + name);
             }
         } catch (Exception e) {
             return WebAgent.error(e.getMessage() == null ? e.toString() : e.getMessage());
         }
+    }
+
+    private static void palaceEmbedLater() {
+        new Thread(() -> { try { Palace.embedPending(AppTools.app); } catch (Exception ignored) {} }, "palace-embed").start();
     }
 
     /** Cheap guard against storing credentials the agent should never keep. */
