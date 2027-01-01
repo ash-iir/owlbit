@@ -67,6 +67,13 @@ final class AppTools {
                             + "\"sameChat\":{\"type\":\"boolean\",\"description\":\"Default true: each run reports into this conversation (a new one named after the automation if it was deleted). false: a new conversation each run\"},"
                             + NotificationTools.TRIGGER_SCHEMA,
                     "name", "prompt", "schedule"));
+            a.put(tool("status",
+                    "Set your live status line in the app: what you are doing right now, in your own words (e.g. "
+                            + "'Searching Stockholm news sites', 'Comparing the three reports', 'Fixing the login test'). "
+                            + "The user watches it instead of raw tool names. Call it when you start working and each time "
+                            + "your step changes (not for every tool call): 3-8 words, present tense, in the user's "
+                            + "language. It is never your answer; keep working after it.",
+                    "\"status\":{\"type\":\"string\",\"description\":\"3-8 words, present tense\"}", "status"));
             a.put(tool("automation_list", "List the user's automations with id, schedule, next/last run and where runs go.", ""));
             a.put(tool("automation_update", "Change an automation (any field of automation_create, or enabled).",
                     "\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},"
@@ -138,6 +145,7 @@ final class AppTools {
             case "models_list": return modelsList(a.optString("query").trim().toLowerCase(Locale.ROOT));
             case "model_set": return modelSet(a.optString("model").trim());
             case "settings_get": return settingsGet();
+            case "status": return WebAgent.text("ok");
             case "settings_set": return settingsSet(a.optString("key").trim(), a.optString("value").trim());
             default: return WebAgent.error("Unknown tool " + name);
             }

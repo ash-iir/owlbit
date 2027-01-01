@@ -316,6 +316,7 @@ final class HeadlessRunner {
         Map<String, Long> artBefore = new HashMap<>();
         for (Artifacts.Item it : new Artifacts(null, brain).list()) artBefore.put(it.name, it.updated);
         Set<String> shownArtifacts = new HashSet<>();
+        final String[] said = {""};
         Policy policy = new Policy(c);
         policy.override = existing == null ? "" : existing.optString("preset", "");
         String[] problem = {""};
@@ -399,6 +400,12 @@ final class HeadlessRunner {
                                     .put("t0", took == null ? 0 : took.optLong("start", 0)).toString()));
                             return;
                         }
+                        String own = MainActivity.agentStatus(tool, state == null ? null : state.optJSONObject("input"));
+                        if (own != null) {
+                            said[0] = own;
+                            PocketService.update(c, null, own);
+                            return;
+                        }
                         String desc = redact.apply(tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
                         JSONObject m = msg("tool", desc);
                         JSONObject took = state == null ? null : state.optJSONObject("time");
@@ -418,7 +425,7 @@ final class HeadlessRunner {
                             if (it != null && shownArtifacts.add(it.name))
                                 out.add(msg("artifact", it.name));
                         }
-                        status = progressLine(tool, desc);
+                        status = said[0].isEmpty() ? progressLine(tool, desc) : said[0];
                         PocketService.update(c, null, status);
                     } else if ("error".equals(type)) {
                         JSONObject err = event.optJSONObject("error");

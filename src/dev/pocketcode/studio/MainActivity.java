@@ -101,6 +101,8 @@ public final class MainActivity extends Workspace {
         boolean automation;
         /** For the foreground notification: "Responding…" / "Co mode", what it is about, and its live progress. */
         String title = "Responding\u2026", name = "", status = "";
+        /** The agent's own status line (status tool); wins over tool-derived progress until it writes a new one. */
+        volatile String said = "";
         /** Actions waiting for this run to end (afterRun / afterStop): they run then, while its chat is on screen. */
         final List<Runnable> after = new ArrayList<>();
         /** Tools still running: part id → {tool, target, output, start}; drawn again when the chat comes back. */
@@ -423,6 +425,14 @@ public final class MainActivity extends Workspace {
             ui.postDelayed(this, 1000);
         }
     };
+    /** The line an agent wrote with its status tool (owlbit_status), or null for any other tool call. */
+    static String agentStatus(String tool, JSONObject in) {
+        if (in == null || !(tool.equals("owlbit_status") || tool.equals("status") || tool.endsWith("_owlbit_status")))
+            return null;
+        String s = in.optString("status", "").trim().replaceAll("\\s+", " ");
+        if (s.isEmpty()) return null;
+        return s.length() > 90 ? s.substring(0, 89) + "\u2026" : s;
+    }
     static void jput(JSONObject o, String k, Object v) {
         try {
             o.put(k, v);
@@ -8093,8 +8103,12 @@ public final class MainActivity extends Workspace {
                                     String target = in == null ? ""
                                             : in.optString("command", in.optString("filePath", in.optString("path",
                                                     in.optString("pattern", in.optString("url", in.optString("query", ""))))));
-                                    String step = redact(r, progressLine(tool, tool + "  " + target));
-                                    runOnUiThread(() -> subUpdate(r, child, x -> jput(x, "step", step)));
+                                    String own = agentStatus(tool, in);
+                                    String step = own != null ? own : redact(r, progressLine(tool, tool + "  " + target));
+                                    runOnUiThread(() -> subUpdate(r, child, x -> {
+                                        if (own != null) jput(x, "said", true);
+                                        if (own != null || !x.optBoolean("said")) jput(x, "step", step);
+                                    }));
                                 } else if ("tool_use".equals(type) && part != null) {
                                     JSONObject state = part.optJSONObject("state");
                                     String path = "", error = "", rawPath = "";
@@ -8118,6 +8132,13 @@ public final class MainActivity extends Workspace {
                                         }
                                     }
                                     String tool = part.optString("tool");
+                                    String own = agentStatus(tool, state == null ? null : state.optJSONObject("input"));
+                                    if (own != null) { // the agent's own status line: no tool row, just the live line
+                                        r.said = own;
+                                        String pid0 = part.optString("id");
+                                        runOnUiThread(() -> { doneToolOf(r, pid0); progress(r, own); });
+                                        return;
+                                    }
                                     String desc = redact(r, tool + "  " + path + (error.isEmpty() ? "" : "\n" + error));
                                     // the agent made or changed an automation: show it as an editable card in the chat
                                     String autoId = "";
@@ -8138,7 +8159,7 @@ public final class MainActivity extends Workspace {
                                         putTool(r, desc, t0, t1);
                                         if (!shownAuto.isEmpty())
                                             put(r, "automation", shownAuto);
-                                        progress(r, progressLine(tool, desc));
+                                        progress(r, r.said.isEmpty() ? progressLine(tool, desc) : r.said);
                                         think(r, "Working…");
                                         if (!brainFile.isEmpty() && art != null) {
                                             Artifacts.Item it = art.find(brainFile);
@@ -8163,9 +8184,10 @@ public final class MainActivity extends Workspace {
                                     JSONObject tm = st == null ? null : st.optJSONObject("time");
                                     long start = tm == null ? 0 : tm.optLong("start", 0);
                                     String pid = part.optString("id"), shownTarget = redact(r, target), shownOut = redact(r, out);
+                                    if (agentStatus(tool, in) != null) return;
                                     runOnUiThread(() -> {
                                         liveToolOf(r, pid, tool, shownTarget, shownOut, start);
-                                        progress(r, progressLine(tool, tool + "  " + shownTarget));
+                                        progress(r, r.said.isEmpty() ? progressLine(tool, tool + "  " + shownTarget) : r.said);
                                         think(r, "Working…");
                                     });
                                 } else if ("error".equals(type) || "retry".equals(type)) {

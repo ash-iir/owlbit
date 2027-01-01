@@ -141,6 +141,8 @@ final class CoMode implements CoView.Source {
     static final class Member {
         final String name, role; // role: coordinator | worker | verifier | monitor
         String brief = "", status = "idle", session = "", activity = "", error = "", model = "";
+        /** What the member itself said it is doing (status tool) this turn; wins over tool names and text. */
+        String said = "";
         int lastPost = 0, readUpTo = 0, turns = 0, steps = 0;
         /** Turns in the current task (the per-member limit); {@link #turns} counts the whole board. */
         int taskTurns = 0;
@@ -1332,6 +1334,7 @@ final class CoMode implements CoView.Source {
             m.error = "";
             m.turnStart = System.currentTimeMillis();
             m.status = "thinking";
+            m.said = "";
             m.activity = "Thinking";
             m.log.add(new Entry("prompt", clip(prompt, 6000)));
         }
@@ -1355,6 +1358,7 @@ final class CoMode implements CoView.Source {
                                     synchronized (lock) {
                                         m.log.add(new Entry("text", clip(a.redact(t), 8000)));
                                         m.status = "thinking";
+                                        if (m.said.isEmpty())
                                         m.activity = t.startsWith("{") || t.startsWith("```")
                                                 ? (m.role.equals("coordinator") ? "Planning the team" : "Working")
                                                 : firstLine(stripMentions(t));
@@ -1392,10 +1396,21 @@ final class CoMode implements CoView.Source {
                                                 in.optString("url", "")))));
                                 what = a.redact(what);
                                 String tool = part.optString("tool");
+                                String own = MainActivity.agentStatus(tool, in);
+                                if (own != null) {
+                                    synchronized (lock) {
+                                        m.said = own;
+                                        m.activity = own;
+                                        m.log.add(new Entry("text", "_" + own + "_"));
+                                    }
+                                    changed();
+                                    return;
+                                }
                                 String out = st == null ? "" : st.optString("output", "").trim();
                                 String err = st == null ? "" : st.optString("error", "").trim();
                                 synchronized (lock) {
                                     m.status = "tool";
+                                    if (m.said.isEmpty())
                                     m.activity = tool.startsWith("browser_") ? MainActivity.browserVerb(tool, false)
                                             : a.progressLine(tool, tool + "  " + firstLine(what)).replaceFirst(" $", "");
                                     m.log.add(new Entry("tool", tool + "\t" + clip(what, 600) + "\t"
@@ -1474,6 +1489,7 @@ final class CoMode implements CoView.Source {
             if (m.turnStart > 0)
                 m.busyMs += System.currentTimeMillis() - m.turnStart;
             m.turnStart = 0;
+            m.said = "";
             if (m.userPaused) {
                 m.status = "paused";
                 m.activity = "Paused by you";
