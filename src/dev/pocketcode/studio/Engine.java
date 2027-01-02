@@ -49,6 +49,7 @@ final class Engine {
                         new BufferedReader(new InputStreamReader(app.getAssets().open("revision.txt")))) {
             revision = in.readLine();
         }
+        revision += "-p" + EnginePatch.VERSION; // the unpacked engine carries this app's JS patches
         core = new File(app.getFilesDir(), "engine-" + revision);
         if (new File(core, ".complete").isFile() && new File(core, "models.json").isFile()
                 && new File(core, "index.js").isFile())
@@ -58,9 +59,16 @@ final class Engine {
         Project.mkdir(extract);
         try (ZipInputStream zip =
                         new ZipInputStream(new BufferedInputStream(app.getAssets().open("engine.zip")))) {
+            Map<String, Integer> applied = new HashMap<>();
             for (ZipEntry e; (e = zip.getNextEntry()) != null;) {
                 File out = Project.child(extract, e.getName());
-                Files.copy(zip, out.toPath());
+                if (EnginePatch.touches(e.getName())) {
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[65536];
+                    for (int n; (n = zip.read(chunk)) > 0;) buf.write(chunk, 0, n);
+                    Files.write(out.toPath(), EnginePatch.apply(e.getName(), buf.toByteArray(), applied));
+                } else
+                    Files.copy(zip, out.toPath());
                 if (!out.setReadOnly())
                     throw new IOException("Unable to protect engine files");
             }
@@ -131,6 +139,12 @@ final class Engine {
     void reset() {
         cancelled = false;
     }
+    /**
+     * For the next run only: "1" = run the model again on the session as it is (the request that stopped, no new
+     * message); "since:<ms>" = the same, but only when the session's last message from the user is that recent
+     * (a turn cut off by an app restart), else the prompt is sent as usual.
+     */
+    volatile String resume;
     /**
      * An engine for one independent run (a conversation's turn): same installed OpenCode and model catalog, but its
      * own process handle, stop flag, approvals and steering, so runs of different conversations never touch each
@@ -605,6 +619,10 @@ final class Engine {
         approvals = approve;
         try {
             Warm w = Prefs.bool("engine.warm", true) ? warm(pb) : null;
+            String again = resume; // set after the warm server is picked: it is for this client run only
+            resume = null;
+            if (again != null && !again.isEmpty() && session != null && !session.isEmpty())
+                pb.environment().put("POCKET_RESUME", again);
             if (w == null) {
                 execute(pb, 600, sink);
                 return;
@@ -1047,6 +1065,10 @@ final class Engine {
         // Co mode members talk to a warm `opencode serve` too (one per configuration, shared by every member with
         // that model), instead of booting OpenCode and reconnecting every MCP server on each turn
         Warm w = Prefs.bool("engine.warm", true) ? warm(pb) : null;
+        String again = resume; // set after the warm server is picked: it is for this client run only
+        resume = null;
+        if (again != null && !again.isEmpty() && session != null && !session.isEmpty())
+            pb.environment().put("POCKET_RESUME", again);
         if (w == null)
             return runOn(pb, null, session, approve, sink, handle, seconds);
         synchronized (WARM) {

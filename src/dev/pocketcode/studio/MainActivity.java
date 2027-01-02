@@ -1567,7 +1567,12 @@ public final class MainActivity extends Workspace {
             if (!onScreen) {
                 if (!canAside(proj, chat, text))
                     return false;
-                sendAside(proj, chat, text, "", "↻ Resumed after restart", "", false, r.optString("session", ""));
+                pendingResume = "since:" + r.optLong("t"); // go on in the session when the request reached it
+                try {
+                    sendAside(proj, chat, text, "", "↻ Resumed after restart", "", false, r.optString("session", ""));
+                } finally {
+                    pendingResume = null;
+                }
                 return false;
             }
             openConversation(proj, chat);
@@ -1595,10 +1600,12 @@ public final class MainActivity extends Workspace {
                 if (!sid.isEmpty())
                     session = sid;
                 resuming = true;
+                pendingResume = "since:" + r.optLong("t"); // go on in the session when the request reached it
                 try {
                     send(text);
                 } finally {
                     resuming = false;
+                    pendingResume = null;
                 }
             }
             return true;
@@ -5296,6 +5303,8 @@ public final class MainActivity extends Workspace {
     }
     /** The usage-limit line Continue replaced; kept on the Continue note so a still-limited model shows it again. */
     String resumeLimit;
+    /** For the next turn started: go on in its session without a new message (see {@link Engine#resume}). */
+    String pendingResume;
     /** An OpenCode turn that ended because the model kept answering nothing (only thoughts or empty replies). */
     static boolean emptyAnswer(String problem) {
         return problem != null && problem.toLowerCase(Locale.ROOT).contains("remained empty");
@@ -5338,12 +5347,14 @@ public final class MainActivity extends Workspace {
         dropStopLines();
         resuming = true;
         resumeNote = "↻ Continued";
+        pendingResume = session.isEmpty() ? null : "1"; // the stopped request again, exactly where it stopped
         try {
             send(session.isEmpty() ? "Your last turn stopped on the model's usage limit. Continue my last request from "
                     + "where the conversation above stopped (check what is already done first):\n\n" + lastUserText()
                                    : CONTINUE_LIMIT);
         } finally {
             resuming = false;
+            pendingResume = null;
         }
     }
     String lastUserText() {
@@ -8280,6 +8291,8 @@ public final class MainActivity extends Workspace {
         String runProject = r.project, runChat = r.chat;
         markRun("chat", runProject, runChat, "", text, readOnly, previous);
         r.engine = engine.fork();
+        r.engine.resume = pendingResume;
+        pendingResume = null;
         r.title = "Responding\u2026";
         r.name = titleFrom(text);
         r.status = "";
@@ -8473,8 +8486,9 @@ public final class MainActivity extends Workspace {
                                     String msg =
                                             redact(r, err == null ? event.optString("error", "Request failed")
                                                                : err.optString("message", err.toString()));
+                                    boolean empty = err != null && "empty-response".equals(err.optString("type"));
                                     if (type.equals("retry"))
-                                        runOnUiThread(() -> think(r, "Retrying · " + msg));
+                                        runOnUiThread(() -> think(r, empty ? "No reply yet · asking again…" : "Retrying · " + msg));
                                     else
                                         result[0] = msg;
                                 }
@@ -8518,7 +8532,8 @@ public final class MainActivity extends Workspace {
                                 attempt--; // not a usage-limit retry
                                 runOnUiThread(() -> think(r, "Retrying…"));
                                 askSession = seenSession[0];
-                                askPrompt = CONTINUE_EMPTY;
+                                askPrompt = CONTINUE_EMPTY; // only if the session can't be resumed as it is
+                                eng.resume = "1"; // the same request again, no new message
                                 continue;
                             }
                             if (attempt >= Engine.RETRY_WAITS.length || eng.isCancelled() || !CoMode.quota(result[0]))
@@ -8546,6 +8561,7 @@ public final class MainActivity extends Workspace {
                                 askSession = seenSession[0];
                                 askPrompt = "Your last turn stopped on the model's usage limit. Continue from where you "
                                         + "stopped and finish what was asked.";
+                                eng.resume = "1"; // the request that hit the limit again, no new message
                             }
                         }
                         missed.addAll(eng.takeUnsteered());
