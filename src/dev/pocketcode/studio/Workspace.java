@@ -282,7 +282,7 @@ abstract class Workspace extends Ui {
             Project p = new Project(tmp, name);
             try {
                 if (request == FOLDER)
-                    copyTree(uri, DocumentsContract.getTreeDocumentId(uri), "", p, new Project.Limit());
+                    copyTree(uri, DocumentsContract.getTreeDocumentId(uri), "", p);
                 else
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
                         if (in == null)
@@ -295,7 +295,7 @@ abstract class Workspace extends Ui {
             }
         }, () -> choose(name));
     }
-    void copyTree(Uri tree, String id, String prefix, Project target, Project.Limit limit) throws Exception {
+    void copyTree(Uri tree, String id, String prefix, Project target) throws Exception {
         ContentResolver cr = getContentResolver();
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
         String[] cols = {
@@ -309,15 +309,14 @@ abstract class Workspace extends Ui {
                     throw new IOException("Invalid filename");
                 if (Project.ignored(name))
                     continue;
-                limit.add(0);
                 String path = prefix + name;
                 File dest = Project.child(target.files, path);
                 if (Document.MIME_TYPE_DIR.equals(cursor.getString(2)))
-                    copyTree(tree, child, path + "/", target, limit);
+                    copyTree(tree, child, path + "/", target);
                 else
                     try (InputStream in = cr.openInputStream(
                                  DocumentsContract.buildDocumentUriUsingTree(tree, child))) {
-                        limit.receive(in, dest);
+                        Project.receive(in, dest);
                     }
             }
         }

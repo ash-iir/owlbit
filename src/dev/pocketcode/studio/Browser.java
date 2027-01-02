@@ -322,7 +322,7 @@ final class Browser {
         jar = new File(new File(c.getFilesDir(), "browser"), "cookies.json");
         try {
             if (jar.isFile() && !cookiesTxt().isFile())
-                writeTxt(new org.json.JSONArray(Project.read(jar)));
+                writeTxt(new org.json.JSONArray(Project.text(jar)));
         } catch (Exception ignored) {
         }
         if (front != null && !front.isClosed())
@@ -487,7 +487,7 @@ final class Browser {
         try {
             if (jar == null || !jar.isFile())
                 return;
-            org.json.JSONArray a = new org.json.JSONArray(Project.read(jar));
+            org.json.JSONArray a = new org.json.JSONArray(Project.text(jar));
             if (a.length() > 0)
                 call(session, "setCookies", new org.json.JSONObject().put("cookies", a));
         } catch (Exception ignored) {
@@ -755,7 +755,7 @@ final class Browser {
         try {
             if (jar == null || !jar.isFile())
                 return false;
-            org.json.JSONArray a = new org.json.JSONArray(Project.read(jar));
+            org.json.JSONArray a = new org.json.JSONArray(Project.text(jar));
             int n = 0;
             for (int i = 0; i < a.length(); i++) {
                 String d = a.getJSONObject(i).optString("domain").replaceFirst("^\\.", "");

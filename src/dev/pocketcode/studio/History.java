@@ -41,15 +41,19 @@ final class History {
             objects.mkdirs();
             snaps.mkdirs();
             Map<String, String> map = new TreeMap<>();
-            for (String path : Project.list(project.files)) {
+            for (String path : tracked()) {
                 File f = Project.child(project.files, path);
-                byte[] data = Files.readAllBytes(f.toPath());
-                String h = sha1(data);
+                String h = sha1(f); // streamed: any file size
                 File obj = new File(objects, h.substring(0, 2) + "/" + h.substring(2));
                 if (!obj.isFile()) {
                     obj.getParentFile().mkdirs();
                     File tmp = new File(obj.getPath() + ".part");
-                    try (OutputStream o = new GZIPOutputStream(new FileOutputStream(tmp))) { o.write(data); }
+                    try (OutputStream o = new GZIPOutputStream(new FileOutputStream(tmp), 65536)) {
+                        Files.copy(f.toPath(), o);
+                    } catch (IOException e) {
+                        tmp.delete();
+                        throw e;
+                    }
                     if (!tmp.renameTo(obj)) throw new IOException("history write failed");
                 }
                 map.put(path, h);
@@ -116,10 +120,10 @@ final class History {
     /** Files that differ between a snapshot and the project now: "+ path", "- path", "~ path". */
     List<String> diff(Snap s) throws IOException {
         List<String> out = new ArrayList<>();
-        Set<String> now = Project.list(project.files);
+        Set<String> now = tracked();
         for (Map.Entry<String, String> e : s.files.entrySet()) {
             if (!now.contains(e.getKey())) out.add("- " + e.getKey());
-            else if (!sha1(Files.readAllBytes(Project.child(project.files, e.getKey()).toPath())).equals(e.getValue()))
+            else if (!sha1(Project.child(project.files, e.getKey())).equals(e.getValue()))
                 out.add("~ " + e.getKey());
         }
         for (String p : now) if (!s.files.containsKey(p)) out.add("+ " + p);
@@ -132,12 +136,19 @@ final class History {
         if (s == null) throw new IOException("This version is no longer kept");
         snapshot("Before restoring", s.chat);
         if (project.pending()) project.discard(); // a waiting proposal belongs to the state being left
-        for (String p : Project.list(project.files))
+        for (String p : tracked())
             if (!s.files.containsKey(p)) Files.deleteIfExists(Project.child(project.files, p).toPath());
-        for (Map.Entry<String, String> e : s.files.entrySet()) {
-            File dest = Project.child(project.files, e.getKey());
-            dest.getParentFile().mkdirs();
-            Files.write(dest.toPath(), blob(e.getValue()));
+        try {
+            for (Map.Entry<String, String> e : s.files.entrySet()) {
+                File dest = Project.child(project.files, e.getKey());
+                dest.getParentFile().mkdirs();
+                File obj = new File(objects, e.getValue().substring(0, 2) + "/" + e.getValue().substring(2));
+                try (InputStream in = new GZIPInputStream(new FileInputStream(obj), 65536)) {
+                    Files.copy(in, dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        } catch (IOException e) {
+            throw Project.storage(e);
         }
         pruneEmptyDirs(project.files);
     }
@@ -172,6 +183,28 @@ final class History {
             File[] fs = ds[i].listFiles();
             for (int k = 0; fs != null && k < fs.length; k++)
                 if (!used.contains(ds[i].getName() + fs[k].getName())) fs[k].delete();
+        }
+    }
+    /**
+     * The files history versions: every project file except dependency/tool/VCS folders (node_modules, .git, ...),
+     * which are regenerable, would be re-read on every snapshot and are left as they are by a restore.
+     */
+    Set<String> tracked() throws IOException {
+        Set<String> out = new TreeSet<>();
+        for (String p : Project.list(project.files))
+            if (!Project.bulky(p)) out.add(p);
+        return out;
+    }
+    static String sha1(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] buf = new byte[65536];
+            for (int n; (n = in.read(buf)) != -1;) md.update(buf, 0, n);
+            StringBuilder b = new StringBuilder();
+            for (byte x : md.digest()) b.append(String.format("%02x", x));
+            return b.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new RuntimeException(e);
         }
     }
     static String sha1(byte[] d) {

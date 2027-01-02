@@ -2657,7 +2657,7 @@ public final class MainActivity extends Workspace {
         m.modified = f.lastModified();
         m.prompted = f.lastModified();
         try {
-            JSONObject o = new JSONObject(Project.read(f));
+            JSONObject o = new JSONObject(Project.text(f));
             m.pinned = o.optBoolean("pinned");
             m.automation = o.optString("automation", "");
             m.prompted = o.optLong("prompted", f.lastModified());
@@ -2870,7 +2870,7 @@ public final class MainActivity extends Workspace {
                 if ("pinned".equals(field))
                     live.chatPinned = (Boolean) value;
             }
-            JSONObject o = f.isFile() ? new JSONObject(Project.read(f)) : new JSONObject();
+            JSONObject o = f.isFile() ? new JSONObject(Project.text(f)) : new JSONObject();
             o.put(field, value);
             Project.write(f, o.toString());
             render();
@@ -2919,7 +2919,7 @@ public final class MainActivity extends Workspace {
             return;
         try {
             File dir = new File(new File(projects, projectName), "chats");
-            JSONObject o = new JSONObject(Project.read(new File(dir, file)));
+            JSONObject o = new JSONObject(Project.text(new File(dir, file)));
             String name = System.currentTimeMillis() + ".json";
             Meta m = meta(new File(dir, file));
             o.put("title", "Fork of " + m.title);
@@ -3937,7 +3937,7 @@ public final class MainActivity extends Workspace {
         File f = new File(new File(new File(projects, runProject), "chats"), runChat);
         String first = "", reply = "";
         try {
-            JSONObject o = new JSONObject(Project.read(f));
+            JSONObject o = new JSONObject(Project.text(f));
             if (!o.optString("title", "").isEmpty())
                 return;
             JSONArray msgs = o.optJSONArray("messages");
@@ -4003,7 +4003,7 @@ public final class MainActivity extends Workspace {
                         ChatRun live = runs.get(key(runProject, runChat));
                         if (live != null && live.chatTitle.isEmpty())
                             live.chatTitle = t; // its run saves the chat when it ends
-                        JSONObject o = new JSONObject(Project.read(f));
+                        JSONObject o = new JSONObject(Project.text(f));
                         if (!o.optString("title", "").isEmpty())
                             return;
                         o.put("title", t);
@@ -4212,7 +4212,10 @@ public final class MainActivity extends Workspace {
 
     void selectFile() {
         try {
-            String[] files = Project.list(project.files).toArray(new String[0]);
+            List<String> all = new ArrayList<>();
+            for (String p : Project.list(project.files))
+                if (!Project.bulky(p)) all.add(p); // not node_modules/.git/... (thousands of files)
+            String[] files = all.toArray(new String[0]);
             if (files.length == 0) {
                 tip("This project has no files");
                 return;
@@ -5091,7 +5094,7 @@ public final class MainActivity extends Workspace {
             }
             JSONArray part = before(end);
             File dir = chats();
-            JSONObject o = new JSONObject(Project.read(new File(dir, chatName)));
+            JSONObject o = new JSONObject(Project.text(new File(dir, chatName)));
             String name = System.currentTimeMillis() + ".json";
             String t = chatTitle.isEmpty() ? "conversation" : chatTitle;
             o.put("title", "Branch of " + t);
@@ -6491,7 +6494,7 @@ public final class MainActivity extends Workspace {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null)
                     throw new IOException("Unable to read file");
-                new Project.Limit().receive(in, dest);
+                Project.receive(in, dest);
                 if (composer != null)
                     draft = composer.getText().toString();
                 uploads.add(dest);
@@ -6628,6 +6631,8 @@ public final class MainActivity extends Workspace {
     int[] lineCounts() {
         int add = 0, del = 0;
         for (String path : changed) {
+            if (Project.bulky(path))
+                continue; // dependency files: not counted (reading thousands of them here would stall)
             try {
                 File a = new File(project.files, path), b = new File(project.stage, path);
                 Map<String, Integer> bag = new HashMap<>();

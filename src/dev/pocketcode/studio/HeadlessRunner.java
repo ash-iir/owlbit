@@ -692,7 +692,7 @@ final class HeadlessRunner {
     }
     private static JSONObject readJson(File f) {
         try {
-            return new JSONObject(Project.read(f));
+            return new JSONObject(Project.text(f));
         } catch (Exception e) {
             return null;
         }

@@ -2069,7 +2069,7 @@ final class CoMode implements CoView.Source {
     static CoMode restore(MainActivity a, File dir, File cwd, String chatKey, String runProject, String runChat,
                           String newTask) {
         try {
-            JSONObject o = new JSONObject(Project.read(new File(dir, "state.json")));
+            JSONObject o = new JSONObject(Project.text(new File(dir, "state.json")));
             String saved = o.optString("task", "");
             String task = newTask != null ? newTask : saved;
             if (task.isEmpty() || saved.isEmpty())
@@ -2275,7 +2275,7 @@ final class CoMode implements CoView.Source {
                     continue;
                 String body;
                 try {
-                    body = Project.read(f).trim();
+                    body = Project.text(f).trim();
                 } catch (Exception e) {
                     body = "";
                 }

@@ -129,7 +129,7 @@ public final class NotifyWatcher extends NotificationListenerService {
             File f = new File(c.getFilesDir(), FILE);
             if (!f.isFile())
                 return;
-            JSONArray arr = new JSONArray(Project.read(f));
+            JSONArray arr = new JSONArray(Project.text(f));
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o != null)

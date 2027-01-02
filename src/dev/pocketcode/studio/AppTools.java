@@ -500,7 +500,7 @@ final class AppTools {
             return true;
         });
         if (done == null) {
-            JSONObject o = new JSONObject(Project.read(f));
+            JSONObject o = new JSONObject(Project.text(f));
             o.put("title", title);
             Project.write(f, o.toString());
         }
