@@ -5248,6 +5248,10 @@ public final class MainActivity extends Workspace {
     }
     /** Note recorded instead of "Resumed after restart" for the next resuming send. */
     String resumeNote;
+    /** Pauses (s) before continuing a turn the model answered with nothing; grows so a busy gateway can recover. */
+    static final int[] EMPTY_WAITS = {3, 8, 20, 45};
+    static final String CONTINUE_EMPTY = "Your last reply came back empty. Continue exactly where you stopped "
+            + "(check what you already did first) and finish what was asked.";
     static final String CONTINUE_LIMIT = "Your last turn stopped on the model's usage limit. Continue exactly where you "
             + "stopped (check what you already did first) and finish what was asked.";
     /**
@@ -5283,9 +5287,9 @@ public final class MainActivity extends Workspace {
             if (role.equals("assistant") || role.equals("tool"))
                 break; // the model answered since: an older limit says nothing now
         }
+        // only the gateway's own reset time (from a real limit answer) or the limit line before counts: an anonymous
+        // probe can say "limited" while this chat's requests still go through
         boolean limited = Limits.resetAt(rs.id()) > 0;
-        if (!limited && Limits.free(rs.provider, rs.model))
-            limited = Limits.probe(rs.provider, rs.model) > 0;
         if (!limited && before == null)
             return null;
         return before != null ? before : "Usage limit reached for this model.";
@@ -8483,6 +8487,7 @@ public final class MainActivity extends Workspace {
                             try { snapFor.put("snap", snapId); } catch (JSONException ignored) {}
                         // Usage limit / rate limit: wait and try again (30 s, 1 min, 2 min), continuing the session.
                         String askPrompt = finalPrompt, askSession = previous;
+                        int empties = 0;
                         for (int attempt = 0;; attempt++) {
                             try {
                                 eng.ask(r.proj, rs, askPrompt, askSession, readOnly, r.policy, brain,
@@ -8496,6 +8501,25 @@ public final class MainActivity extends Workspace {
                                     throw io;
                                 if (result[0].isEmpty())
                                     result[0] = redact(r, message(io));
+                            }
+                            // the model sometimes answers nothing a few times in a row (empty replies from the
+                            // gateway): continue the same session after a short pause instead of stopping the task
+                            if (emptyAnswer(result[0]) && !eng.isCancelled() && empties < EMPTY_WAITS.length
+                                    && seenSession[0] != null && !seenSession[0].isEmpty()) {
+                                int wait = EMPTY_WAITS[empties++];
+                                for (int left = wait; left > 0 && !eng.isCancelled(); left--) {
+                                    int l = left;
+                                    runOnUiThread(() -> think(r, "No reply yet · trying again in " + l + "s"));
+                                    Thread.sleep(1000);
+                                }
+                                if (eng.isCancelled())
+                                    throw new java.io.IOException("Stopped");
+                                result[0] = "";
+                                attempt--; // not a usage-limit retry
+                                runOnUiThread(() -> think(r, "Retrying…"));
+                                askSession = seenSession[0];
+                                askPrompt = CONTINUE_EMPTY;
+                                continue;
                             }
                             if (attempt >= Engine.RETRY_WAITS.length || eng.isCancelled() || !CoMode.quota(result[0]))
                                 break;
