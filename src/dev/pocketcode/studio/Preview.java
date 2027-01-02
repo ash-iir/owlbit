@@ -117,9 +117,10 @@ final class Preview {
         if (!f.getPath().startsWith(root.getPath() + "/"))
             return null;
         if (!f.exists() && rel.startsWith("projects/")) {
-            String[] p = rel.split("/", 4);
-            if (p.length == 4 && p[2].equals("proposal"))
-                f = new File(root, "projects/" + p[1] + "/files/" + p[3]).getCanonicalFile();
+            // projects/<name>/proposal/… or a conversation's own projects/_scratch/spaces/<chat>/proposal/…
+            int at = rel.indexOf("/proposal/");
+            if (at > 0)
+                f = new File(root, rel.substring(0, at) + "/files/" + rel.substring(at + 10)).getCanonicalFile();
         }
         if (f.isDirectory())
             f = new File(f, "index.html");

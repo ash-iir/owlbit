@@ -202,6 +202,7 @@ public final class MainActivity extends Workspace {
         chatPinned = r.chatPinned;
         policy.override = r.preset;
         chatName = r.chat;
+        scope();
         queued.clear();
         queued.addAll(r.queued);
         unsent.clear();
@@ -226,6 +227,7 @@ public final class MainActivity extends Workspace {
     ChatRun beginRun(String kind) {
         if (chatName.isEmpty())
             chatName = System.currentTimeMillis() + ".json";
+        scope();
         ChatRun r = new ChatRun(kind, project, chatName, policy, settings);
         r.preset = policy.override;
         r.policy.override = policy.override;
@@ -1054,7 +1056,7 @@ public final class MainActivity extends Workspace {
     static final Map<String, int[]> STAGES = new HashMap<>();
     static void stageIn(Project p) throws IOException {
         synchronized (STAGES) {
-            int[] u = STAGES.get(p.root.getName());
+            int[] u = STAGES.get(p.id);
             if (u == null || u[0] <= 0) {
                 boolean cut = p.interrupted(); // the app was killed mid-run: keep that run's work, don't start over
                 if (!cut)
@@ -1063,7 +1065,7 @@ public final class MainActivity extends Workspace {
                 u = new int[2];
                 if (cut)
                     u[1] = 1;
-                STAGES.put(p.root.getName(), u);
+                STAGES.put(p.id, u);
             }
             u[0]++;
         }
@@ -1071,12 +1073,12 @@ public final class MainActivity extends Workspace {
     /** Ends one run's use; {@code keep} = it may have written (finish), else read-only (discard). Returns the changes. */
     static List<String> stageOut(Project p, boolean keep) throws IOException {
         synchronized (STAGES) {
-            int[] u = STAGES.get(p.root.getName());
+            int[] u = STAGES.get(p.id);
             if (u != null && keep)
                 u[1] = 1;
             if (u != null && --u[0] > 0)
                 return keep ? p.differences() : new ArrayList<String>();
-            STAGES.remove(p.root.getName());
+            STAGES.remove(p.id);
             if (u != null && u[1] != 0 || u == null && keep)
                 return p.finish();
             p.discard();
@@ -1086,14 +1088,20 @@ public final class MainActivity extends Workspace {
     /** A run of this window works in this project's staging folder right now. */
     static boolean stageBusy(String project) {
         synchronized (STAGES) {
-            int[] u = project == null ? null : STAGES.get(project);
-            return u != null && u[0] > 0;
+            if (project == null)
+                return false;
+            // a project name covers its conversations' own folders too ("name#chat"); an id is that one folder
+            for (Map.Entry<String, int[]> e : STAGES.entrySet())
+                if ((e.getKey().equals(project) || !project.contains("#") && e.getKey().startsWith(project + "#"))
+                        && e.getValue()[0] > 0)
+                    return true;
+            return false;
         }
     }
     /** After a failed start (nothing staged by this run): what the run used to do, unless other runs use the folder. */
     static List<String> stageFallback(Project p, boolean keep) {
         try {
-            if (stageBusy(p.root.getName()))
+            if (stageBusy(p.id))
                 return new ArrayList<>();
             if (keep)
                 return p.finish();
@@ -1764,6 +1772,7 @@ public final class MainActivity extends Workspace {
                 if (!openNew(name))
                     return false;
                 chatName = System.currentTimeMillis() + ".json";
+                scope();
                 chatTitle = autoName;
             }
             chatAutomation = automation; // saveChat writes "automation" into the conversation
@@ -2096,6 +2105,7 @@ public final class MainActivity extends Workspace {
     private String previousPage = "";
 
     void render() {
+        scope();
         if (root == null)
             return;
         String page = tab + "/" + project.root.getName() + "/" + chatName + "/" + folder + "/" + opened + "/" + review;
@@ -2879,8 +2889,7 @@ public final class MainActivity extends Workspace {
             else if (i == 2)
                 fork(projectName, file);
             else
-                confirm("Delete conversation?", "“\u2068" + m.title + "\u2069” and its artifacts will be removed.", "Delete",
-                        () -> deleteChat(projectName, file));
+                confirmDelete(m.title, projectName, file);
         }
     }
     void updateChat(File f, String field, Object value) {
@@ -2905,15 +2914,41 @@ public final class MainActivity extends Workspace {
             tip("Couldn’t update conversation");
         }
     }
+    /** Delete a conversation; a standalone one can take its own files with it (on by default). */
+    void confirmDelete(String title, String projectName, String file) {
+        File own = Project.spaceDir(projects, projectName, file);
+        boolean hasFiles = false;
+        try {
+            hasFiles = own != null && !Project.list(new File(own, "files")).isEmpty();
+        } catch (Exception ignored) {
+        }
+        String msg = "“\u2068" + title + "\u2069” and its artifacts will be removed.";
+        if (!hasFiles) {
+            confirm("Delete conversation?", msg, "Delete", () -> deleteChat(projectName, file, false));
+            return;
+        }
+        final boolean[] withFiles = {true};
+        LinearLayout r = row();
+        TextView t = label("Also delete this conversation’s files", ts(15), TEXT);
+        r.addView(t, weight(0, W));
+        r.addView(toggle(true, on -> withFiles[0] = on));
+        dialog("Delete conversation?", msg, r, null, null, "Cancel", "Delete", true, () -> {
+            deleteChat(projectName, file, withFiles[0]);
+            return true;
+        });
+    }
     void deleteChat(String projectName, String file) {
+        deleteChat(projectName, file, false);
+    }
+    void deleteChat(String projectName, String file, boolean withFiles) {
         ChatRun live = runs.get(key(projectName, file));
         if (live != null) {
             if (shown(live))
-                afterStop(() -> deleteChat(projectName, file));
+                afterStop(() -> deleteChat(projectName, file, withFiles));
             else { // not on screen: stop it, then delete once it has ended
                 live.after.clear();
                 stopRun(live);
-                MAIN_HANDLER.postDelayed(() -> deleteChat(projectName, file), 600);
+                MAIN_HANDLER.postDelayed(() -> deleteChat(projectName, file, withFiles), 600);
             }
             return;
         }
@@ -2923,6 +2958,9 @@ public final class MainActivity extends Workspace {
             Palace.forgetChat(this, file);
             getSharedPreferences("palace_marks", MODE_PRIVATE).edit().remove(projectName + "/" + file).apply();
             Project.erase(Artifacts.brain(dir, file));
+            File own = Project.spaceDir(projects, projectName, file);
+            if (withFiles && own != null && !stageBusy(projectName + "#" + own.getName()))
+                Project.erase(own);
             // Co / swarm state folders of this chat ("<chat>-<run>.co") go with it.
             String base = file.endsWith(".json") ? file.substring(0, file.length() - 5) : file;
             File[] left = dir.listFiles();
@@ -2956,10 +2994,24 @@ public final class MainActivity extends Workspace {
             File from = Artifacts.brain(dir, file);
             if (from.isDirectory())
                 copyDir(from, Artifacts.brain(dir, name));
+            copyChatFiles(projectName, file, name);
             openConversation(projectName, name);
             {}
         } catch (Exception e) {
             alert("Fork conversation", message(e));
+        }
+    }
+    /** A branch or fork of a standalone conversation starts with a copy of that conversation's files. */
+    void copyChatFiles(String projectName, String from, String to) {
+        File dest = Project.spaceDir(projects, projectName, to);
+        if (dest == null)
+            return;
+        try {
+            Project src = new Project(projects, projectName, from);
+            if (!src.home.equals(dest))
+                Project.copyTree(src.files, new File(dest, "files"));
+        } catch (Exception e) {
+            alert("Conversation files", message(e));
         }
     }
     static void copyDir(File from, File to) throws IOException {
@@ -3079,6 +3131,31 @@ public final class MainActivity extends Workspace {
         tab = AGENT;
         render();
     }
+    /**
+     * A standalone conversation (not in a project) works on its own files: the project on screen follows the
+     * conversation shown, so Files, review and history show only that conversation's files. A conversation not sent
+     * yet keeps what is added to it in a "new" folder that becomes its own once it gets its name.
+     */
+    void scope() {
+        if (project == null || !project.root.getName().equals(SCRATCH))
+            return;
+        String want = Project.spaceOf(project.root, chatName);
+        if (want.equals(project.space))
+            return;
+        try {
+            Project was = project;
+            File target = want.isEmpty() ? null : new File(new File(was.root, Project.SPACES), want);
+            if (was.space.equals(Project.NEW) && target != null && !target.exists() && !stageBusy(was.id)
+                    && !Project.list(was.files).isEmpty())
+                Project.move(was.home, target);
+            project = new Project(projects, SCRATCH, chatName);
+            changed = project.pending() ? project.differences() : new ArrayList<>();
+            opened = folder = review = "";
+            editor = null;
+        } catch (Exception e) {
+            android.util.Log.w("Owlbit", "conversation files", e);
+        }
+    }
     void resetChat() {
         persistDraft();
         stashShown(); // a live run keeps this conversation's state while another one is shown
@@ -3097,6 +3174,7 @@ public final class MainActivity extends Workspace {
         artifacts = null;
         policy.override = "";
         composer = null;
+        scope();
     }
     // ------------------------------------------------------------------ per-chat drafts
     /** Key of the chat the text in {@link #draft} belongs to; null = not known yet (loaded on the next render). */
@@ -3506,6 +3584,7 @@ public final class MainActivity extends Workspace {
             // Co mode runs one team at a time: this one starts in its conversation when the other one ends
             if (chatName.isEmpty())
                 chatName = System.currentTimeMillis() + ".json";
+            scope();
             if (composer != null)
                 composer.setText("");
             draft = "";
@@ -3536,6 +3615,7 @@ public final class MainActivity extends Workspace {
         hideIme();
         if (chatName.isEmpty())
             chatName = System.currentTimeMillis() + ".json";
+        scope();
         if (composer != null)
             composer.setText("");
         draft = "";
@@ -3638,7 +3718,7 @@ public final class MainActivity extends Workspace {
                 changes.addAll(staged ? stageOut(r.proj, true) : stageFallback(r.proj, true));
             } catch (Exception e) {
                 try {
-                    if (!stageBusy(r.project))
+                    if (!stageBusy(r.proj.id))
                         r.proj.discard();
                 } catch (IOException ignored) {
                 }
@@ -5130,6 +5210,10 @@ public final class MainActivity extends Workspace {
             o.put("ctx", 0);
             o.put("messages", part);
             Project.write(new File(dir, name), o.toString());
+            File from = Artifacts.brain(dir, chatName);
+            if (from.isDirectory())
+                copyDir(from, Artifacts.brain(dir, name));
+            copyChatFiles(project.root.getName(), chatName, name);
             openConversation(project.root.getName(), name);
             {}
         } catch (Exception e) {
@@ -5356,7 +5440,7 @@ public final class MainActivity extends Workspace {
         if (!idle(() -> continueLast()))
             return;
         // like a typed message: the edits the stopped turn left for review are kept, and the run goes on from them
-        if (project.pending() && !stageBusy(project.root.getName()))
+        if (project.pending() && !stageBusy(project.id))
             try {
                 project.accept();
                 changed = new ArrayList<>();
@@ -6792,6 +6876,7 @@ public final class MainActivity extends Workspace {
             chatPinned = o.optBoolean("pinned");
             policy.override = o.optString("preset", "");
             chatName = name;
+            scope();
             Artifacts made = new Artifacts(this, Artifacts.brain(chats(), chatName));
             made.onCommentsChanged = this::render;
             artifacts = made;
@@ -6807,6 +6892,7 @@ public final class MainActivity extends Workspace {
         try {
             if (chatName.isEmpty())
                 chatName = System.currentTimeMillis() + ".json";
+            scope();
             writeChat(chats(), chatName, chatTitle, coSticky, chatAutomation, chatPinned, prompted, policy.override,
                     session, ctxTokens, messages);
             prefs.edit().putString("chat/" + project.root.getName(), chatName).apply();
@@ -6973,6 +7059,7 @@ public final class MainActivity extends Workspace {
             return text;
         StringBuilder b = new StringBuilder(text);
         File brain = Artifacts.brain(chats(), chatName.isEmpty() ? (chatName = System.currentTimeMillis() + ".json") : chatName);
+        scope();
         for (File f : new ArrayList<>(uploads)) {
             File dest = new File(brain, "uploads/" + f.getName());
             try {
@@ -8120,6 +8207,7 @@ public final class MainActivity extends Workspace {
             chatName = draftChat.isEmpty() ? System.currentTimeMillis() + ".json" : draftChat; // the name its engine was warmed for
             draftChat = "";
         }
+        scope();
         File brain = Artifacts.brain(chats(), chatName);
         brain.mkdirs();
         currentBrain = brain;
@@ -8216,20 +8304,23 @@ public final class MainActivity extends Workspace {
     ChatRun sendAside(String name, String chat, String text, String title, String note, String automation,
             boolean bubble, String sessionOverride) {
         try {
-            Project p = project != null && project.root.getName().equals(name) ? project : new Project(projects, name);
-            File dir = new File(p.root, "chats");
-            Project.mkdir(dir);
             if (chat == null || chat.isEmpty())
                 chat = System.currentTimeMillis() + ".json";
             if (runs.containsKey(key(name, chat)))
                 return null;
+            Project p = project != null && project.root.getName().equals(name)
+                            && project.space.equals(Project.spaceOf(project.root, chat))
+                    ? project
+                    : new Project(projects, name, chat);
+            File dir = new File(p.root, "chats");
+            Project.mkdir(dir);
             File f = Project.child(dir, chat);
             JSONObject o = f.isFile()
                     ? new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"))
                     : new JSONObject();
-            if (p.pending() && !stageBusy(name)) { // like a message sent on screen: the earlier edits are kept
+            if (p.pending() && !stageBusy(p.id)) { // like a message sent on screen: the earlier edits are kept
                 p.accept();
-                if (project != null && project.root.getName().equals(name))
+                if (project != null && project.id.equals(p.id))
                     changed = new ArrayList<>();
             }
             ChatRun r = new ChatRun("chat", p, chat, policy, settings);

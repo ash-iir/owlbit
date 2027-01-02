@@ -8,20 +8,38 @@ import java.nio.charset.StandardCharsets;
 
 final class Project {
     final File root, files, stage, ready, backup;
+    /** Where this workspace's folders live: the project folder, or a standalone conversation's own folder. */
+    final File home;
+    /** The conversation whose own workspace this is ("" = the project's shared one). */
+    final String space;
+    /** Key of this workspace's one staging folder: the project name, or "name#chat" for a conversation's own. */
+    final String id;
     /** The in-app text editor's limit per file (not a limit on projects: those have none but the phone's storage). */
     static final int MAX_FILE = 512 * 1024;
     /** Room left free for the phone itself when copying project files. */
     static final long RESERVE = 32L * 1024 * 1024;
     static final String STORAGE_FULL = "Not enough free storage on this phone. Free up some space and try again.";
+    /** Standalone conversations (not in a project) each keep their files here, one folder per conversation. */
+    static final String SPACES = "spaces", SCRATCH = "_scratch", NEW = "_new";
 
     Project(File parent, String name) throws IOException {
+        this(parent, name, "");
+    }
+    /** {@code chat}: for standalone conversations, the one whose own files to work on; ignored for projects. */
+    Project(File parent, String name, String chat) throws IOException {
         if (!valid(name))
             throw new IOException("Choose a shorter project name without slashes.");
         root = new File(parent, name);
-        files = new File(root, "files");
-        stage = new File(root, "proposal");
-        backup = new File(root, "previous");
-        ready = new File(root, "pending");
+        if (name.equals(SCRATCH))
+            since(root); // stamped before any conversation is made in this version
+        String sp = name.equals(SCRATCH) ? spaceOf(root, chat) : "";
+        space = sp;
+        home = sp.isEmpty() ? root : new File(new File(root, SPACES), sp);
+        id = sp.isEmpty() ? name : name + "#" + sp;
+        files = new File(home, "files");
+        stage = new File(home, "proposal");
+        backup = new File(home, "previous");
+        ready = new File(home, "pending");
         if (backup.exists()) {
             if (!files.exists())
                 move(backup, files);
@@ -31,6 +49,60 @@ final class Project {
                 ready.delete();
         }
         mkdir(files);
+    }
+    /** A standalone conversation's folder name; "" for one made before conversations had their own (shared files). */
+    static String spaceOf(File scratch, String chat) {
+        String base = chat == null ? "" : chat.endsWith(".json") ? chat.substring(0, chat.length() - 5) : chat;
+        if (base.isEmpty())
+            return NEW; // a conversation not sent yet: its uploads move to its own folder once it has a name
+        if (!base.matches("[\\p{L}\\p{N}_.+()-]{1,80}") || base.startsWith("."))
+            return NEW;
+        try {
+            long made = Long.parseLong(base);
+            if (made < since(scratch) && !new File(new File(scratch, SPACES), base).isDirectory())
+                return "";
+        } catch (NumberFormatException ignored) {
+        }
+        return base;
+    }
+    /** When conversations started to get their own folders (older ones keep the shared one). */
+    static synchronized long since(File scratch) {
+        File f = new File(new File(scratch, SPACES), ".since");
+        try {
+            return Long.parseLong(text(f).trim());
+        } catch (Exception e) {
+            long now = System.currentTimeMillis();
+            try {
+                write(f, String.valueOf(now));
+            } catch (IOException ignored) {
+            }
+            return now;
+        }
+    }
+    /** A standalone conversation's own folder (null when it works in a shared one). */
+    static File spaceDir(File projects, String name, String chat) {
+        if (!SCRATCH.equals(name))
+            return null;
+        File root = new File(projects, name);
+        String sp = spaceOf(root, chat);
+        return sp.isEmpty() || sp.equals(NEW) ? null : new File(new File(root, SPACES), sp);
+    }
+    /** Copies a folder tree (files and links), checking free storage first. */
+    static void copyTree(File from, File to) throws IOException {
+        mkdir(to);
+        if (!from.isDirectory())
+            return;
+        Set<String> paths = new TreeSet<>(), links = new TreeSet<>();
+        long[] bytes = {0};
+        scan(from, "", paths, links, bytes);
+        room(to, bytes[0]);
+        for (String path : paths) {
+            File dest = child(to, path);
+            mkdir(dest.getParentFile());
+            Files.copy(child(from, path).toPath(), dest.toPath(), StandardCopyOption.COPY_ATTRIBUTES,
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
+        for (String link : links) copyLink(from, to, link);
     }
 
     static boolean valid(String name) {
@@ -252,7 +324,7 @@ final class Project {
         return ready.isFile() && stage.isDirectory();
     }
     /** Marks the staging folder as in use by live runs; left behind only when the app was killed mid-run. */
-    File inUse() { return new File(root, "staging"); }
+    File inUse() { return new File(home, "staging"); }
     /** A run was cut off by an app restart while working here: its staging folder still holds that work. */
     boolean interrupted() { return inUse().isFile() && stage.isDirectory() && !pending(); }
     void prepare() throws IOException {

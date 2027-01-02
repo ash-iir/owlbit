@@ -243,9 +243,9 @@ final class HeadlessRunner {
             return false;
         }
         text = AutomationQueue.withContext(text, head); // e.g. the notification that triggered it
-        Project project = new Project(projects, name);
         Project.mkdir(chats);
         String chat = exists ? wanted : System.currentTimeMillis() + ".json";
+        Project project = new Project(projects, name, chat);
         File file = Project.child(chats, chat);
         long startedAt = System.currentTimeMillis();
         String runHeader = AutomationRun.header(auto, auto.optLong("lastRun", 0)); // before this run stamps lastRun

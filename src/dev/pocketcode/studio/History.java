@@ -24,7 +24,7 @@ final class History {
 
     History(Project p) {
         project = p;
-        dir = new File(p.root, "history");
+        dir = new File(p.home, "history");
         objects = new File(dir, "objects");
         snaps = new File(dir, "snaps");
     }
