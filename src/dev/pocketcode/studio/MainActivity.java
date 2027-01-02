@@ -5250,6 +5250,46 @@ public final class MainActivity extends Workspace {
     String resumeNote;
     static final String CONTINUE_LIMIT = "Your last turn stopped on the model's usage limit. Continue exactly where you "
             + "stopped (check what you already did first) and finish what was asked.";
+    /**
+     * The usage-limit line to show for a turn that got no answer, when the model is still limited: its remembered
+     * reset time, a free model's check, or a usage-limit error that ended this chat's previous turn. Else null.
+     * Blocking (may check the gateway); call off the UI thread.
+     */
+    static String stillLimited(Engine.Settings rs, JSONArray msgs) {
+        String before = null;
+        for (int i = msgs == null ? -1 : msgs.length() - 1; i >= 0; i--) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null)
+                continue;
+            String role = m.optString("role");
+            if (role.equals("error")) {
+                if (CoMode.quota(m.optString("text"))) {
+                    before = m.optString("text");
+                    break;
+                }
+            } else if (role.equals("assistant") || role.equals("tool"))
+                break; // the model answered since: an older limit says nothing now
+        }
+        boolean limited = Limits.resetAt(rs.id()) > 0;
+        if (!limited && Limits.free(rs.provider, rs.model))
+            limited = Limits.probe(rs.provider, rs.model) > 0;
+        if (!limited && before == null)
+            return null;
+        return before != null ? before : "Usage limit reached for this model.";
+    }
+    /** Drops the error and note lines a stopped turn left at the end of the chat (Continue replaces them). */
+    void dropStopLines() {
+        int end = messages.length();
+        while (end > 0) {
+            JSONObject m = messages.optJSONObject(end - 1);
+            String role = m == null ? "" : m.optString("role");
+            if (!role.equals("error") && !role.equals("note"))
+                break;
+            end--;
+        }
+        if (end < messages.length())
+            messages = before(end);
+    }
     /** Continue: resume the stopped turn in the same session instead of starting the request over. */
     void continueLast() {
         if (running) {
@@ -5258,6 +5298,16 @@ public final class MainActivity extends Workspace {
         }
         if (!idle(() -> continueLast()))
             return;
+        // like a typed message: the edits the stopped turn left for review are kept, and the run goes on from them
+        if (project.pending() && !stageBusy(project.root.getName()))
+            try {
+                project.accept();
+                changed = new ArrayList<>();
+            } catch (IOException e) {
+                tip("Couldn’t apply earlier changes: " + message(e));
+                return;
+            }
+        dropStopLines();
         resuming = true;
         resumeNote = "↻ Continued";
         try {
@@ -8465,6 +8515,13 @@ public final class MainActivity extends Workspace {
                                 changes.addAll(stageFallback(r.proj, userStop || !readOnly));
                         } catch (Exception ignored) {
                         }
+                    }
+                    // a turn that got no answer at all while the model is still limited (free models often answer
+                    // empty then) shows the same usage-limit line again, so Continue stays and nothing new is claimed
+                    if (!answered[0] && !result[0].isEmpty() && !STOPPED.equals(result[0]) && !CoMode.quota(result[0])) {
+                        String limit = stillLimited(rs, r.messages);
+                        if (limit != null)
+                            result[0] = limit;
                     }
                     runOnUiThread(() -> {
                         r.steerable = false;
