@@ -5256,18 +5256,31 @@ public final class MainActivity extends Workspace {
      * Blocking (may check the gateway); call off the UI thread.
      */
     static String stillLimited(Engine.Settings rs, JSONArray msgs) {
+        // this turn's own lines are skipped; then the turn's start (a user message, or a Continue note that remembers
+        // the limit line it replaced) and the error that ended the turn before it say whether a limit was on
         String before = null;
+        boolean crossed = false;
         for (int i = msgs == null ? -1 : msgs.length() - 1; i >= 0; i--) {
             JSONObject m = msgs.optJSONObject(i);
             if (m == null)
                 continue;
             String role = m.optString("role");
-            if (role.equals("error")) {
-                if (CoMode.quota(m.optString("text"))) {
-                    before = m.optString("text");
+            if (role.equals("user") || role.equals("note") && !m.optString("limit").isEmpty()) {
+                crossed = true;
+                if (!m.optString("limit").isEmpty()) {
+                    before = m.optString("limit");
                     break;
                 }
-            } else if (role.equals("assistant") || role.equals("tool"))
+                continue;
+            }
+            if (!crossed)
+                continue;
+            if (role.equals("error")) {
+                if (CoMode.quota(m.optString("text")))
+                    before = m.optString("text");
+                break;
+            }
+            if (role.equals("assistant") || role.equals("tool"))
                 break; // the model answered since: an older limit says nothing now
         }
         boolean limited = Limits.resetAt(rs.id()) > 0;
@@ -5277,14 +5290,25 @@ public final class MainActivity extends Workspace {
             return null;
         return before != null ? before : "Usage limit reached for this model.";
     }
+    /** The usage-limit line Continue replaced; kept on the Continue note so a still-limited model shows it again. */
+    String resumeLimit;
+    /** An OpenCode turn that ended because the model kept answering nothing (only thoughts or empty replies). */
+    static boolean emptyAnswer(String problem) {
+        return problem != null && problem.toLowerCase(Locale.ROOT).contains("remained empty");
+    }
     /** Drops the error and note lines a stopped turn left at the end of the chat (Continue replaces them). */
     void dropStopLines() {
         int end = messages.length();
+        resumeLimit = null;
         while (end > 0) {
             JSONObject m = messages.optJSONObject(end - 1);
             String role = m == null ? "" : m.optString("role");
             if (!role.equals("error") && !role.equals("note"))
                 break;
+            if (resumeLimit == null && role.equals("error") && CoMode.quota(m.optString("text")))
+                resumeLimit = m.optString("text");
+            else if (resumeLimit == null && role.equals("note") && !m.optString("limit").isEmpty())
+                resumeLimit = m.optString("limit");
             end--;
         }
         if (end < messages.length())
@@ -8099,7 +8123,12 @@ public final class MainActivity extends Workspace {
         composer = null;
         if (resuming) {
             record("note", resumeNote != null ? resumeNote : "↻ Resumed after restart");
-            resumeNote = null;
+            if (resumeLimit != null)
+                try {
+                    messages.getJSONObject(messages.length() - 1).put("limit", resumeLimit);
+                } catch (JSONException ignored) {
+                }
+            resumeNote = resumeLimit = null;
         }
         else if (text.equals(unsentNow))
             unsentNow = null; // a steered message the last turn could not take: its bubble is already there
@@ -8516,10 +8545,15 @@ public final class MainActivity extends Workspace {
                         } catch (Exception ignored) {
                         }
                     }
-                    // a turn that got no answer at all while the model is still limited (free models often answer
-                    // empty then) shows the same usage-limit line again, so Continue stays and nothing new is claimed
-                    if (!answered[0] && !result[0].isEmpty() && !STOPPED.equals(result[0]) && !CoMode.quota(result[0])) {
-                        String limit = stillLimited(rs, r.messages);
+                    // a turn that got no answer (or ended on empty answers) while the model is still limited (free
+                    // models often answer empty then) shows the same usage-limit line again, so Continue stays
+                    if ((!answered[0] || emptyAnswer(result[0])) && !result[0].isEmpty() && !STOPPED.equals(result[0])
+                            && !CoMode.quota(result[0])) {
+                        String limit = null;
+                        try {
+                            limit = stillLimited(rs, r.messages);
+                        } catch (RuntimeException ignored) { // the chat changed under the check: keep the error as is
+                        }
                         if (limit != null)
                             result[0] = limit;
                     }
