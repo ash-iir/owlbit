@@ -88,6 +88,8 @@ public final class MainActivity extends Workspace {
      * conversation is opened again ({@link #restoreShown}), so every chat shows its own live state.
      */
     static final class ChatRun {
+        /** A save of this run's conversation is already scheduled (see {@link MainActivity#autosave}). */
+        boolean savePending;
         final String kind, project, chat, key;
         final Project proj;
         volatile Engine engine;
@@ -335,6 +337,7 @@ public final class MainActivity extends Workspace {
             record(role, text);
         else
             recordInto(r.messages, role, text, 0, 0);
+        autosave(r);
     }
     /** Adds to the run's conversation: a live bubble when it is on screen. */
     void put(ChatRun r, String role, String text) {
@@ -342,6 +345,7 @@ public final class MainActivity extends Workspace {
             append(role, text);
         else
             recordInto(r.messages, role, text, 0, 0);
+        autosave(r);
     }
     void putTool(ChatRun r, String desc, long t0, long t1) {
         if (shown(r)) {
@@ -351,6 +355,21 @@ public final class MainActivity extends Workspace {
             toolT0 = toolT1 = 0;
         } else
             recordInto(r.messages, "tool", desc, t0, t1);
+        autosave(r);
+    }
+    /**
+     * Writes a running conversation to its file a moment after it changes, so what the agent already said and did
+     * is still there when the app is killed or updated mid-turn (the turn then resumes after it).
+     */
+    void autosave(ChatRun r) {
+        if (r == null || r.savePending)
+            return;
+        r.savePending = true;
+        ui.postDelayed(() -> {
+            r.savePending = false;
+            if (runs.get(r.key) == r)
+                saveRun(r);
+        }, 1500);
     }
     String sess(ChatRun r) {
         return shown(r) ? session : r.session;
@@ -1131,6 +1150,7 @@ public final class MainActivity extends Workspace {
             customUrl = settings.url;
             customModel = settings.model;
         }
+        restoreProviders();
         importName = b == null ? "" : b.getString("import", "");
         try {
             if (!projects.exists()) {
@@ -6345,6 +6365,7 @@ public final class MainActivity extends Workspace {
         // Labels come only from real usage-limit errors (cleared by the next successful reply), so nothing to ask.
     }
     void modelSheet() {
+        providerModels();
         hideIme();
         limitLabels.clear();
         if (engine == null || engine.catalog.all.isEmpty()) {
@@ -8785,8 +8806,75 @@ public final class MainActivity extends Workspace {
     final Map<String, String> sessionKeys = new HashMap<>();
     final Map<String, Set<String>> enabled = new HashMap<>();
     String customModel = "", customUrl = "";
+    static final String PROVIDERS = "providers.v1";
+    /**
+     * Connected providers survive restarts: their keys (encrypted with the phone's Keystore), the models loaded for
+     * them and the custom endpoint. Written whenever one is connected, changed or disconnected.
+     */
+    void saveProviders() {
+        try {
+            JSONObject keys = new JSONObject(), models = new JSONObject();
+            for (Map.Entry<String, String> e : sessionKeys.entrySet()) {
+                String sealed = e.getValue().isEmpty() ? "" : Secrets.seal(e.getValue());
+                if (sealed != null)
+                    keys.put(e.getKey(), sealed);
+            }
+            for (Map.Entry<String, Set<String>> e : enabled.entrySet())
+                models.put(e.getKey(), new JSONArray(e.getValue()));
+            prefs.edit().putString(PROVIDERS, new JSONObject().put("keys", keys).put("models", models)
+                                                      .put("customUrl", customUrl).put("customModel", customModel)
+                                                      .toString()).apply();
+        } catch (JSONException ignored) {
+        }
+    }
+    void restoreProviders() {
+        try {
+            String raw = prefs.getString(PROVIDERS, "");
+            if (raw.isEmpty())
+                return;
+            JSONObject o = new JSONObject(raw), keys = o.optJSONObject("keys"), models = o.optJSONObject("models");
+            if (keys != null)
+                for (Iterator<String> it = keys.keys(); it.hasNext();) {
+                    String id = it.next(), sealed = keys.optString(id);
+                    String secret = sealed.isEmpty() ? "" : Secrets.open(sealed);
+                    if (secret != null)
+                        sessionKeys.put(id, secret);
+                }
+            if (models != null)
+                for (Iterator<String> it = models.keys(); it.hasNext();) {
+                    String id = it.next();
+                    JSONArray a = models.optJSONArray(id);
+                    Set<String> set = new HashSet<>();
+                    for (int i = 0; a != null && i < a.length(); i++) set.add(a.optString(i));
+                    if (sessionKeys.containsKey(id))
+                        enabled.put(id, set);
+                }
+            if (customUrl.isEmpty() && sessionKeys.containsKey("studio")) {
+                customUrl = o.optString("customUrl", "");
+                customModel = o.optString("customModel", "");
+            }
+            providerModels();
+            if (settings.key.isEmpty())
+                settings.key = sessionKeys.getOrDefault(settings.provider, "");
+        } catch (JSONException ignored) {
+        }
+    }
+    /** Puts the connected providers' models back in the catalog (it is rebuilt when the model list refreshes). */
+    void providerModels() {
+        for (Map.Entry<String, Set<String>> e : enabled.entrySet())
+            for (String path : e.getValue())
+                if (path.startsWith(e.getKey() + "/") && !engine.catalog.lookup.containsKey(path)) {
+                    Catalog.Model m = engine.catalog.add(e.getKey(), path.substring(e.getKey().length() + 1));
+                    m.query = path.toLowerCase(Locale.ROOT);
+                }
+    }
     boolean allowed(String id) {
         Catalog.Model m = engine.catalog.lookup.get(id);
+        if (m == null && id.contains("/")
+                && enabled.getOrDefault(id.substring(0, id.indexOf('/')), Collections.emptySet()).contains(id)) {
+            providerModels(); // the model list was rebuilt since the provider was connected
+            m = engine.catalog.lookup.get(id);
+        }
         return m != null && m.chat() && !m.retired()
                 && (m.available || enabled.getOrDefault(m.provider.id, Collections.emptySet()).contains(id));
     }
@@ -8832,6 +8920,7 @@ public final class MainActivity extends Workspace {
         {
             sessionKeys.put(provider, secret);
             enabled.put(provider, new HashSet<>(ids));
+            saveProviders();
             for (String path : ids)
                 if (!engine.catalog.lookup.containsKey(path)) {
                     Catalog.Model m = engine.catalog.add(provider, path.substring(provider.length() + 1));
@@ -9434,7 +9523,7 @@ public final class MainActivity extends Workspace {
                 : p.key.isEmpty()
                 ? "This provider needs separate setup. It may require sign-in or a specific endpoint."
                 : "Provider credential · " + p.key;
-        c.addView(label(note + "\nKeys stay in memory for this app session.", 13, MUTED));
+        c.addView(label(note + "\nSaved on this phone, encrypted.", 13, MUTED));
         gap(c, 16);
         if (sessionKeys.containsKey(provider))
             c.addView(button("Disconnect", false, () -> {
@@ -9444,6 +9533,7 @@ public final class MainActivity extends Workspace {
                     customModel = "";
                     customUrl = "";
                 }
+                saveProviders();
                 if (settings.provider.equals(provider))
                     selectDefault();
                 d.dismiss();
@@ -9499,6 +9589,7 @@ public final class MainActivity extends Workspace {
             customUrl = base;
             customModel = name;
             addCustom();
+            saveProviders();
             useModel(provider, name, base, secret);
         });
         loadBtn[0] = lb;
